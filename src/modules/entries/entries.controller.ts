@@ -34,12 +34,18 @@ export class EntriesController {
 
   @Post()
   @ApiOperation({ summary: 'Create a new entry (start timer)' })
-  create(@Body() createEntryDto: CreateEntryDto, @CurrentUser() user: AuthUser) {
+  create(
+    @Body() createEntryDto: CreateEntryDto,
+    @CurrentUser() user: AuthUser,
+  ) {
     return this.entriesService.create(createEntryDto, user?.username);
   }
 
   @Post('group')
-  @ApiOperation({ summary: 'Start one entry per PC for a group under one customer (all or nothing)' })
+  @ApiOperation({
+    summary:
+      'Start one entry per PC for a group under one customer (all or nothing)',
+  })
   createGroup(@Body() dto: CreateGroupEntryDto, @CurrentUser() user: AuthUser) {
     return this.entriesService.createGroup(dto, user?.username);
   }
@@ -72,7 +78,6 @@ export class EntriesController {
   }
 
   @OwnerOnly()
-
   @Get('deleted')
   @ApiOperation({ summary: 'Get all deleted entries' })
   getDeleted(@Query() query: EntryQueryDto) {
@@ -81,12 +86,18 @@ export class EntriesController {
 
   @Patch(':id/end')
   @ApiOperation({ summary: 'End an entry (stop timer and calculate cost)' })
-  endEntry(@Param('id') id: string, @Body() endEntryDto: EndEntryDto, @CurrentUser() user: AuthUser) {
+  endEntry(
+    @Param('id') id: string,
+    @Body() endEntryDto: EndEntryDto,
+    @CurrentUser() user: AuthUser,
+  ) {
     return this.entriesService.endEntry(id, endEntryDto, false, user?.username);
   }
 
   @Patch(':id/payment')
-  @ApiOperation({ summary: 'Update payment for an entry (split payment support)' })
+  @ApiOperation({
+    summary: 'Update payment for an entry (split payment support)',
+  })
   updatePayment(
     @Param('id') id: string,
     @Body() updatePaymentDto: UpdatePaymentDto,
@@ -101,7 +112,6 @@ export class EntriesController {
   }
 
   @OwnerOnly()
-
   @Post(':id/restore')
   @ApiOperation({ summary: 'Restore a soft-deleted entry' })
   restore(@Param('id') id: string) {
@@ -109,13 +119,14 @@ export class EntriesController {
   }
 
   @Put(':id/items')
-  @ApiOperation({ summary: 'Replace the snacks/drinks on a session (updates bill and stock)' })
+  @ApiOperation({
+    summary: 'Replace the snacks/drinks on a session (updates bill and stock)',
+  })
   setItems(@Param('id') id: string, @Body() dto: SetEntryItemsDto) {
     return this.entriesService.setItems(id, dto.items);
   }
 
   @OwnerOnly()
-
   @Delete(':id/soft')
   @ApiOperation({ summary: 'Soft delete an entry' })
   softDelete(@Param('id') id: string) {
@@ -130,15 +141,12 @@ export class EntriesController {
 
   @Patch(':id')
   @ApiOperation({ summary: 'Update an entry' })
-  update(@Param('id') id: string, @Body() updateEntryDto: UpdateEntryDto, @CurrentUser() user: AuthUser) {
+  update(
+    @Param('id') id: string,
+    @Body() updateEntryDto: UpdateEntryDto,
+    @CurrentUser() user: AuthUser,
+  ) {
     return this.entriesService.update(id, updateEntryDto, user?.username);
   }
-
-  @OwnerOnly()
-
-  @Delete(':id')
-  @ApiOperation({ summary: 'Delete an entry' })
-  remove(@Param('id') id: string) {
-    return this.entriesService.delete(id);
-  }
+  // No permanent delete: sessions are only soft-deleted (DELETE :id/soft) so money history can't vanish
 }

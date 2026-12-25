@@ -23,6 +23,9 @@ import { BackupsModule } from './modules/backups/backups.module';
 import { JwtAuthGuard } from './modules/auth/guards/jwt-auth.guard';
 import { OwnerOnlyGuard } from './modules/auth/guards/owner-only.guard';
 import { UsersModule } from './modules/users/users.module';
+import { WalletModule } from './modules/wallet/wallet.module';
+import { PcAgentsModule } from './modules/pc-agents/pc-agents.module';
+import { AuditModule } from './modules/audit/audit.module';
 import { AllExceptionsFilter } from './common/filters/http-exception.filter';
 import { LoggingInterceptor } from './common/interceptors/logging.interceptor';
 
@@ -49,6 +52,9 @@ import { LoggingInterceptor } from './common/interceptors/logging.interceptor';
     ReportsModule,
     BackupsModule,
     UsersModule,
+    PcAgentsModule,
+    WalletModule,
+    AuditModule,
   ],
   controllers: [AppController],
   providers: [

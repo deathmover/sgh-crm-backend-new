@@ -22,7 +22,7 @@ export class ReportsService {
   ) {}
 
   private async loadPeriod(range: Range) {
-    const [entries, creditPayments, memberships, expenses, items] = await Promise.all([
+    const [entries, creditPayments, memberships, expenses, items, wallet] = await Promise.all([
       this.prisma.entry.findMany({
         where: { startTime: range, isDeleted: false },
         select: {
@@ -59,8 +59,13 @@ export class ReportsService {
         where: { entry: { isDeleted: false, startTime: range } },
         select: { name: true, quantity: true, total: true, unitCost: true, entry: { select: { startTime: true } } },
       }),
+      // Wallet top-ups minus refunds: money taken on the day it changed hands
+      this.prisma.walletTransaction.findMany({
+        where: { createdAt: range, type: { in: ['topup', 'refund'] } },
+        select: { cashAmount: true, onlineAmount: true, createdAt: true },
+      }),
     ]);
-    return { entries, creditPayments, memberships, expenses, items };
+    return { entries, creditPayments, memberships, expenses, items, wallet };
   }
 
   private summarizeItems(items: { name: string; quantity: number; total: number; unitCost: number | null }[]) {
@@ -140,6 +145,8 @@ export class ReportsService {
         creditCollectedOnline: other.creditOnline,
         membershipCash: other.membershipCash,
         membershipOnline: other.membershipOnline,
+        walletCash: other.walletCash,
+        walletOnline: other.walletOnline,
         totalCash,
         totalOnline,
         total: totalIncome,
@@ -174,17 +181,17 @@ export class ReportsService {
     const start = new Date(year, month - 1, 1);
     const end = new Date(year, month, 0);
     const range = dateRange(start, end);
-    const { entries, creditPayments, memberships, expenses, items } = await this.loadPeriod(range);
+    const { entries, creditPayments, memberships, expenses, items, wallet } = await this.loadPeriod(range);
     const settings = await this.settings.get();
 
     // One row per calendar day
     const days = new Map<string, {
       date: string; sessions: number; hours: number; sessionCash: number; sessionOnline: number;
-      creditCollected: number; membershipSales: number; snackSales: number; expenses: number; creditGiven: number;
+      creditCollected: number; membershipSales: number; walletTopUps: number; snackSales: number; expenses: number; creditGiven: number;
     }>();
     for (let d = new Date(start); d <= end; d.setDate(d.getDate() + 1)) {
       const key = toLocalDateKey(d);
-      days.set(key, { date: key, sessions: 0, hours: 0, sessionCash: 0, sessionOnline: 0, creditCollected: 0, membershipSales: 0, snackSales: 0, expenses: 0, creditGiven: 0 });
+      days.set(key, { date: key, sessions: 0, hours: 0, sessionCash: 0, sessionOnline: 0, creditCollected: 0, membershipSales: 0, walletTopUps: 0, snackSales: 0, expenses: 0, creditGiven: 0 });
     }
     const day = (date: Date) => days.get(toLocalDateKey(date))!;
 
@@ -199,11 +206,12 @@ export class ReportsService {
     }
     for (const p of creditPayments) day(p.createdAt).creditCollected += p.totalAmount;
     for (const m of memberships) day(m.purchaseDate).membershipSales += m.paymentAmount;
+    for (const w of wallet) day(w.createdAt).walletTopUps += w.cashAmount + w.onlineAmount;
     for (const x of expenses) day(x.date).expenses += x.amount;
     for (const i of items) day(i.entry.startTime).snackSales += i.total;
 
     const daily = [...days.values()].map((r) => {
-      const income = r.sessionCash + r.sessionOnline + r.creditCollected + r.membershipSales;
+      const income = r.sessionCash + r.sessionOnline + r.creditCollected + r.membershipSales + r.walletTopUps;
       return { ...r, hours: round2(r.hours), expenses: round2(r.expenses), income: round2(income), net: round2(income - r.expenses) };
     });
 
@@ -212,6 +220,7 @@ export class ReportsService {
     const sessionOnline = sum('sessionOnline');
     const creditCollectedCash = creditPayments.reduce((s, p) => s + p.cashAmount, 0);
     const membershipCash = memberships.reduce((s, m) => s + membershipSplit(m).cash, 0);
+    const walletCash = wallet.reduce((s, w) => s + w.cashAmount, 0);
     const totalIncome = sum('income');
     const totalExpenses = sum('expenses');
     const snacks = this.summarizeItems(items);
@@ -233,9 +242,10 @@ export class ReportsService {
         sessionRevenue: round2(sessionCash + sessionOnline),
         creditCollected: sum('creditCollected'),
         membershipSales: sum('membershipSales'),
+        walletTopUps: sum('walletTopUps'),
         totalIncome,
-        cashIncome: round2(sessionCash + creditCollectedCash + membershipCash),
-        onlineIncome: round2(totalIncome - (sessionCash + creditCollectedCash + membershipCash)),
+        cashIncome: round2(sessionCash + creditCollectedCash + membershipCash + walletCash),
+        onlineIncome: round2(totalIncome - (sessionCash + creditCollectedCash + membershipCash + walletCash)),
         totalExpenses,
         netProfit: round2(totalIncome - totalExpenses),
         profitMargin: totalIncome > 0 ? round2(((totalIncome - totalExpenses) / totalIncome) * 100) : 0,

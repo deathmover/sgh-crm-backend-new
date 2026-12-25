@@ -35,12 +35,16 @@ model Customer {
   email         String?
   notes         String?
   pendingCredit Float                @default(0)
+  walletBalance Int                  @default(0) // Prepaid money; spent on PC-login sessions
+  loyaltyPoints Int                  @default(0)
+  pinHash       String?              // bcrypt of the PIN for logging in on a gaming PC
   createdAt     DateTime             @default(now())
   updatedAt     DateTime             @updatedAt
   entries        Entry[]
   memberships    CustomerMembership[]
   bookings       Booking[]
   creditPayments CreditPayment[]
+  walletTransactions WalletTransaction[]
 
   @@index([phone])
   @@index([name])
@@ -87,6 +91,8 @@ model Entry {
   onlineAmount       Int                 @default(0) // Amount paid online
   creditAmount       Int                 @default(0) // Amount in credit
   creditPaid         Int                 @default(0) // Credit later settled via pay-credit (money counted on the payment day)
+  walletAmount       Int                 @default(0) // Paid from the customer's wallet (money was counted on the top-up day)
+  walletLogin        Boolean             @default(false) // Started by the customer logging in on the PC; billed from the wallet at the end
   pcNumber           String?             // PC/Machine unit number
   beverages          Json?               // Beverages sold: { "item": "quantity" }
   beveragesAmount    Int                 @default(0) // Total beverages cost
@@ -325,6 +331,27 @@ model CreditPayment {
   @@map("credit_payments")
 }
 
+/// Wallet ledger. Top-ups are money received that day (cash/online); session and
+/// points rows move balance only.
+model WalletTransaction {
+  id           String   @id @default(cuid())
+  customer     Customer @relation(fields: [customerId], references: [id], onDelete: Cascade)
+  customerId   String
+  type         String   // topup | session | points | refund | adjust
+  amount       Int      // + adds to the balance, - takes from it
+  cashAmount   Int      @default(0)
+  onlineAmount Int      @default(0)
+  points       Int?     // points converted (type points)
+  entryId      String?
+  notes        String?
+  createdBy    String?
+  createdAt    DateTime @default(now())
+
+  @@index([customerId])
+  @@index([createdAt])
+  @@map("wallet_transactions")
+}
+
 model DailyBalance {
   id               String   @id @default(cuid())
   date             DateTime @unique
@@ -428,4 +455,21 @@ model StockMovement {
   @@index([productId])
   @@index([createdAt])
   @@map("stock_movements")
+}
+
+/// Who changed or deleted what, written by AuditInterceptor for every change made through the API.
+model AuditLog {
+  id        String   @id @default(cuid())
+  createdAt DateTime @default(now())
+  username  String?  // login that made the change
+  action    String   // create | update | delete | restore | pay-credit | end | ...
+  entity    String   // API resource, e.g. entries, customers, expenses
+  entityId  String?
+  label     String?  // customer / item name at the time, for reading the log
+  path      String
+  changes   String?  // JSON: { diff: {field: [old, new]}, record, created, body }
+
+  @@index([createdAt])
+  @@index([entity, entityId])
+  @@map("audit_logs")
 }

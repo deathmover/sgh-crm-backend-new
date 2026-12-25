@@ -1,12 +1,16 @@
 import { BadRequestException, Injectable, NotFoundException } from '@nestjs/common';
-import { costFromRates, sessionCost, type ControllerRates, type PricedMachine } from './pricing';
+import { costFromRates, happyHourPercent, sessionCost, withHappyHour, type ControllerRates, type PricedMachine } from './pricing';
+import { SettingsService } from '../settings/settings.module';
 import { Prisma } from '@prisma/client';
 import { formatPcNumbers, parsePcNumbers } from './pc-numbers';
 import { PrismaService } from '../../config/database.config';
 
 @Injectable()
 export class MachinesService {
-  constructor(private prisma: PrismaService) {}
+  constructor(
+    private prisma: PrismaService,
+    private settings: SettingsService,
+  ) {}
 
   async findAll() {
     const machines = await this.prisma.machine.findMany({
@@ -180,9 +184,15 @@ export class MachinesService {
    * (pcNumber holds the controller count there). Replaces the
    * "cost × controllers" logic that was copy-pasted in five places.
    */
-  async calculateSessionCost(machineId: string, roundedMinutes: number, pcNumber?: string | null): Promise<number> {
+  /** Play cost; a session starting in a happy hour gets that discount */
+  async calculateSessionCost(machineId: string, roundedMinutes: number, pcNumber?: string | null, startTime?: Date | string): Promise<number> {
     const machine = await this.findOne(machineId);
-    return sessionCost(machine as unknown as PricedMachine, roundedMinutes, pcNumber);
+    const cost = sessionCost(machine as unknown as PricedMachine, roundedMinutes, pcNumber);
+    return startTime ? withHappyHour(cost, await this.happyHourAt(new Date(startTime))) : cost;
+  }
+
+  async happyHourAt(start: Date): Promise<number> {
+    return happyHourPercent((await this.settings.get()).happyHours, start);
   }
 
   /**

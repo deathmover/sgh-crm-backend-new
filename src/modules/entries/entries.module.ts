@@ -5,9 +5,10 @@ import { PrismaService } from '../../config/database.config';
 import { MachinesModule } from '../machines/machines.module';
 import { MembershipsModule } from '../memberships/memberships.module';
 import { ProductsModule } from '../products/products.module';
+import { SettingsModule } from '../settings/settings.module';
 
 @Module({
-  imports: [MachinesModule, ProductsModule, forwardRef(() => MembershipsModule)],
+  imports: [MachinesModule, ProductsModule, SettingsModule, forwardRef(() => MembershipsModule)],
   controllers: [EntriesController],
   providers: [EntriesService, PrismaService],
   exports: [EntriesService],

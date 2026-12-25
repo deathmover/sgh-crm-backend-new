@@ -281,7 +281,7 @@ export class BookingsService {
 
     // Calculate estimated cost and final amount
     const roundedDuration = this.machinesService.roundDuration(booking.duration);
-    const estimatedCost = await this.machinesService.calculateSessionCost(booking.machineId, roundedDuration, booking.pcNumber);
+    const estimatedCost = await this.machinesService.calculateSessionCost(booking.machineId, roundedDuration, booking.pcNumber, new Date());
 
     // Calculate final amount: (cost - discount)
     const finalAmount = Math.max(0, estimatedCost - booking.discount);

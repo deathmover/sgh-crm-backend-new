@@ -89,3 +89,39 @@ export function sessionCost(machine: PricedMachine, roundedMinutes: number, pcNu
   }
   return costFromRates(roundedMinutes, machine) * controllers;
 }
+
+/** Discount window: sessions STARTING inside it get `percent` off the play cost. */
+export interface HappyHour {
+  /** 0 = Sunday … 6 = Saturday; empty means every day */
+  days: number[];
+  /** "HH:MM", local time; `to` before `from` runs past midnight */
+  from: string;
+  to: string;
+  percent: number;
+}
+
+const minutesOf = (hhmm: string) => {
+  const [h, m] = hhmm.split(':').map(Number);
+  return h * 60 + (m || 0);
+};
+
+/** Best happy-hour percent for a session starting at `start` (0 when none applies). */
+export function happyHourPercent(rules: HappyHour[] | null | undefined, start: Date): number {
+  const now = start.getHours() * 60 + start.getMinutes();
+  let best = 0;
+  for (const r of rules ?? []) {
+    const from = minutesOf(r.from);
+    const to = minutesOf(r.to);
+    // A window past midnight belongs to the day it started on
+    const overnight = to <= from;
+    const inWindow = overnight ? now >= from || now < to : now >= from && now < to;
+    if (!inWindow) continue;
+    const day = overnight && now < to ? (start.getDay() + 6) % 7 : start.getDay();
+    if (r.days.length && !r.days.includes(day)) continue;
+    best = Math.max(best, r.percent);
+  }
+  return Math.min(100, Math.max(0, best));
+}
+
+export const withHappyHour = (cost: number, percent: number) =>
+  percent > 0 ? Math.round((cost * (100 - percent)) / 100) : cost;

@@ -4,6 +4,8 @@ import { SwaggerModule, DocumentBuilder } from '@nestjs/swagger';
 import { ConfigService } from '@nestjs/config';
 import { AppModule } from './app.module';
 import { applyPendingRestore, databasePath } from './modules/backups/backup-files';
+import { raw } from 'express';
+import { lanOnlyAgents } from './common/middleware/lan-only-agents';
 
 async function bootstrap() {
   // A restore chosen in Settings swaps the file before anything opens it
@@ -16,6 +18,11 @@ async function bootstrap() {
 
   const configService = app.get(ConfigService);
   const logger = new Logger('Bootstrap');
+
+  // Gaming PCs reach the agent routes over the café network; nothing else
+  app.use(lanOnlyAgents);
+  // PC agents send screen frames as plain JPEG bytes
+  app.use('/api/v1/agent/frame', raw({ type: 'image/jpeg', limit: '4mb' }));
 
   // CORS Configuration
   app.enableCors({
@@ -64,7 +71,7 @@ async function bootstrap() {
   });
 
   const port = configService.get<number>('PORT') || 3000;
-  // Electron sets HOST=127.0.0.1 so other PCs on the café LAN can't reach the API
+  // Electron sets HOST=0.0.0.0 for PC agents; lanOnlyAgents keeps the rest local
   const host = configService.get<string>('HOST');
   await (host ? app.listen(port, host) : app.listen(port));
 

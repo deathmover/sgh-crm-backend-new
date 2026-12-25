@@ -17,7 +17,13 @@ import type { Entry } from '@prisma/client';
 import { CreateEntryDto } from './dto/create-entry.dto';
 import { CreateGroupEntryDto } from './dto/create-group-entry.dto';
 import { splitAdvance } from './group-split';
-import { isControllerPriced, sessionCost, type PricedMachine } from '../machines/pricing';
+import { SettingsService } from '../settings/settings.module';
+import {
+  isControllerPriced,
+  sessionCost,
+  withHappyHour,
+  type PricedMachine,
+} from '../machines/pricing';
 import { EndEntryDto } from './dto/end-entry.dto';
 import { EntryQueryDto } from './dto/entry-query.dto';
 import { UpdatePaymentDto } from './dto/update-payment.dto';
@@ -36,14 +42,30 @@ export class EntriesService {
     private productsService: ProductsService,
     @Inject(forwardRef(() => MembershipsService))
     private membershipsService: MembershipsService,
+    private settingsService: SettingsService,
   ) {}
 
   async create(createEntryDto: CreateEntryDto, billedBy?: string) {
-    const { customerId, machineId, startTime, predefinedDuration, cashAmount, onlineAmount, creditAmount, pcNumber, discount, notes, useMembershipId, finalAmount: finalAmountOverride, items } =
-      createEntryDto;
+    const {
+      customerId,
+      machineId,
+      startTime,
+      predefinedDuration,
+      cashAmount,
+      onlineAmount,
+      creditAmount,
+      pcNumber,
+      discount,
+      notes,
+      useMembershipId,
+      finalAmount: finalAmountOverride,
+      items,
+    } = createEntryDto;
 
     // Menu items, when given, decide the snacks amount
-    const itemLines = items?.length ? await this.productsService.buildLines(this.prisma, items) : [];
+    const itemLines = items?.length
+      ? await this.productsService.buildLines(this.prisma, items)
+      : [];
     const beveragesAmount = itemLines.length
       ? itemLines.reduce((sum, l) => sum + l.total, 0)
       : createEntryDto.beveragesAmount;
@@ -86,7 +108,9 @@ export class EntriesService {
       // Check if membership system is enabled
       const isEnabled = await this.membershipsService.isMembershipEnabled();
       if (!isEnabled) {
-        throw new BadRequestException('Membership system is currently disabled');
+        throw new BadRequestException(
+          'Membership system is currently disabled',
+        );
       }
 
       // Get membership details
@@ -100,11 +124,15 @@ export class EntriesService {
       }
 
       if (membership.customerId !== customerId) {
-        throw new BadRequestException('Membership does not belong to this customer');
+        throw new BadRequestException(
+          'Membership does not belong to this customer',
+        );
       }
 
       if (membership.status !== 'active') {
-        throw new BadRequestException(`Membership is ${membership.status}, not active`);
+        throw new BadRequestException(
+          `Membership is ${membership.status}, not active`,
+        );
       }
 
       if (membership.hoursRemaining <= 0) {
@@ -118,7 +146,7 @@ export class EntriesService {
       // Check if machine type matches membership plan
       if (membership.plan.machineType !== machine.type) {
         throw new BadRequestException(
-          `Membership is for ${membership.plan.machineType} machines, but selected machine is ${machine.type}`
+          `Membership is for ${membership.plan.machineType} machines, but selected machine is ${machine.type}`,
         );
       }
 
@@ -127,7 +155,7 @@ export class EntriesService {
         const hoursNeeded = predefinedDuration / 60; // Convert minutes to hours
         if (hoursNeeded > membership.hoursRemaining) {
           throw new BadRequestException(
-            `Not enough hours in membership. Need: ${hoursNeeded.toFixed(2)} hrs, Available: ${membership.hoursRemaining.toFixed(2)} hrs`
+            `Not enough hours in membership. Need: ${hoursNeeded.toFixed(2)} hrs, Available: ${membership.hoursRemaining.toFixed(2)} hrs`,
           );
         }
       }
@@ -147,7 +175,12 @@ export class EntriesService {
     }
 
     // Membership sessions are paid, unless snacks were ordered
-    if (membershipId && !(itemLines.length ? itemLines.reduce((s, l) => s + l.total, 0) : beveragesAmount)) {
+    if (
+      membershipId &&
+      !(itemLines.length
+        ? itemLines.reduce((s, l) => s + l.total, 0)
+        : beveragesAmount)
+    ) {
       paymentStatus = 'paid';
     }
 
@@ -159,14 +192,22 @@ export class EntriesService {
     if (predefinedDuration) {
       roundedDuration = this.machinesService.roundDuration(predefinedDuration);
       // Includes per-controller pricing for PlayStation
-      estimatedCost = await this.machinesService.calculateSessionCost(machineId, roundedDuration, pcNumber);
+      estimatedCost = await this.machinesService.calculateSessionCost(
+        machineId,
+        roundedDuration,
+        pcNumber,
+        startTime,
+      );
 
       estimatedFinalAmount = estimatedCost;
 
       // Apply discount if provided
       const discountAmount = discount || 0;
       if (discountAmount > 0) {
-        estimatedFinalAmount = Math.max(0, estimatedFinalAmount - discountAmount);
+        estimatedFinalAmount = Math.max(
+          0,
+          estimatedFinalAmount - discountAmount,
+        );
       }
 
       // Add beverages amount if provided
@@ -189,7 +230,9 @@ export class EntriesService {
     // Membership sessions without a fixed duration have nothing to deduct, so
     // they would play for free; require a duration up front instead.
     if (membershipId && !membershipHours) {
-      throw new BadRequestException('Set an expected duration to use membership hours');
+      throw new BadRequestException(
+        'Set an expected duration to use membership hours',
+      );
     }
 
     // Create entry with initial values
@@ -242,15 +285,25 @@ export class EntriesService {
 
     if (itemLines.length) {
       await this.prisma.$transaction(async (tx) => {
-        await tx.entryItem.createMany({ data: itemLines.map((l) => ({ ...l, entryId: created.id })) });
-        await this.productsService.applyStockDiff(tx, created.id, [], itemLines);
+        await tx.entryItem.createMany({
+          data: itemLines.map((l) => ({ ...l, entryId: created.id })),
+        });
+        await this.productsService.applyStockDiff(
+          tx,
+          created.id,
+          [],
+          itemLines,
+        );
       });
     }
 
     // Deduct hours only once the entry exists, so a failed create can't eat them
     if (membershipId && membershipHours) {
       try {
-        await this.membershipsService.deductHours(membershipId, membershipHours);
+        await this.membershipsService.deductHours(
+          membershipId,
+          membershipHours,
+        );
       } catch (error) {
         await this.prisma.entry.delete({ where: { id: created.id } });
         throw error;
@@ -267,49 +320,101 @@ export class EntriesService {
    * split across the PCs by bill.
    */
   async createGroup(dto: CreateGroupEntryDto, billedBy?: string) {
-    const { customerId, machineId, startTime, predefinedDuration, amountEach, discountEach, items, notes } = dto;
+    const {
+      customerId,
+      machineId,
+      startTime,
+      predefinedDuration,
+      amountEach,
+      discountEach,
+      items,
+      notes,
+    } = dto;
 
-    const seats = dto.seats.map((s) => ({ pcNumber: s.pcNumber.trim(), customerId: s.customerId || customerId }));
-    if (seats.some((s) => !s.pcNumber)) throw new BadRequestException('Every player needs a PC number');
-    const repeated = seats.map((s) => s.pcNumber).filter((pc, i, all) => all.indexOf(pc) !== i);
-    if (repeated.length) throw new BadRequestException(`PC ${repeated[0]} is picked twice`);
+    const seats = dto.seats.map((s) => ({
+      pcNumber: s.pcNumber.trim(),
+      customerId: s.customerId || customerId,
+    }));
+    if (seats.some((s) => !s.pcNumber))
+      throw new BadRequestException('Every player needs a PC number');
+    const repeated = seats
+      .map((s) => s.pcNumber)
+      .filter((pc, i, all) => all.indexOf(pc) !== i);
+    if (repeated.length)
+      throw new BadRequestException(`PC ${repeated[0]} is picked twice`);
 
-    const machine = await this.prisma.machine.findUnique({ where: { id: machineId } });
-    if (!machine || !machine.isActive) throw new NotFoundException('Machine not found');
+    const machine = await this.prisma.machine.findUnique({
+      where: { id: machineId },
+    });
+    if (!machine || !machine.isActive)
+      throw new NotFoundException('Machine not found');
     if (isControllerPriced(machine as unknown as PricedMachine)) {
-      throw new BadRequestException(`${machine.name} is billed by controllers; start one entry with the controller count instead`);
+      throw new BadRequestException(
+        `${machine.name} is billed by controllers; start one entry with the controller count instead`,
+      );
     }
 
     const customerIds = [...new Set(seats.map((s) => s.customerId))];
-    const found = await this.prisma.customer.count({ where: { id: { in: customerIds } } });
-    if (found !== customerIds.length) throw new NotFoundException('Customer not found');
+    const found = await this.prisma.customer.count({
+      where: { id: { in: customerIds } },
+    });
+    if (found !== customerIds.length)
+      throw new NotFoundException('Customer not found');
 
     const busy = await this.prisma.entry.findMany({
-      where: { machineId, endTime: null, isDeleted: false, pcNumber: { in: seats.map((s) => s.pcNumber) } },
+      where: {
+        machineId,
+        endTime: null,
+        isDeleted: false,
+        pcNumber: { in: seats.map((s) => s.pcNumber) },
+      },
       select: { pcNumber: true, customer: { select: { name: true } } },
     });
     if (busy.length) {
       const b = busy[0];
-      throw new BadRequestException(`PC ${b.pcNumber} is already in use${b.customer?.name ? ` by ${b.customer.name}` : ''}`);
+      throw new BadRequestException(
+        `PC ${b.pcNumber} is already in use${b.customer?.name ? ` by ${b.customer.name}` : ''}`,
+      );
     }
 
-    const roundedDuration = predefinedDuration ? this.machinesService.roundDuration(predefinedDuration) : undefined;
-    const playCost = roundedDuration ? sessionCost(machine as unknown as PricedMachine, roundedDuration) : 0;
+    const roundedDuration = predefinedDuration
+      ? this.machinesService.roundDuration(predefinedDuration)
+      : undefined;
+    const playCost = roundedDuration
+      ? withHappyHour(
+          sessionCost(machine as unknown as PricedMachine, roundedDuration),
+          await this.machinesService.happyHourAt(new Date(startTime)),
+        )
+      : 0;
     const playAmount = amountEach !== undefined ? amountEach : playCost;
     const discount = discountEach || 0;
     const groupId = randomUUID();
 
     return this.prisma.$transaction(async (tx) => {
-      const itemLines = items?.length ? await this.productsService.buildLines(tx, items) : [];
+      const itemLines = items?.length
+        ? await this.productsService.buildLines(tx, items)
+        : [];
       const snacks = itemLines.reduce((sum, l) => sum + l.total, 0);
 
       // Bills are only known up front when a duration is set (same as a single entry)
-      const bills = seats.map((_, i) => (roundedDuration ? Math.max(0, playAmount - discount) + (i === 0 ? snacks : 0) : 0));
-      const advance = splitAdvance(bills, dto.cashAmount || 0, dto.onlineAmount || 0, dto.creditAmount || 0);
+      const bills = seats.map((_, i) =>
+        roundedDuration
+          ? Math.max(0, playAmount - discount) + (i === 0 ? snacks : 0)
+          : 0,
+      );
+      const advance = splitAdvance(
+        bills,
+        dto.cashAmount || 0,
+        dto.onlineAmount || 0,
+        dto.creditAmount || 0,
+      );
 
       const created: Entry[] = [];
       for (const [i, seat] of seats.entries()) {
-        const paid = advance[i].cashAmount + advance[i].onlineAmount + advance[i].creditAmount;
+        const paid =
+          advance[i].cashAmount +
+          advance[i].onlineAmount +
+          advance[i].creditAmount;
         const entry = await tx.entry.create({
           data: {
             customerId: seat.customerId,
@@ -332,8 +437,15 @@ export class EntriesService {
           },
         });
         if (i === 0 && itemLines.length) {
-          await tx.entryItem.createMany({ data: itemLines.map((l) => ({ ...l, entryId: entry.id })) });
-          await this.productsService.applyStockDiff(tx, entry.id, [], itemLines);
+          await tx.entryItem.createMany({
+            data: itemLines.map((l) => ({ ...l, entryId: entry.id })),
+          });
+          await this.productsService.applyStockDiff(
+            tx,
+            entry.id,
+            [],
+            itemLines,
+          );
         }
         created.push(entry);
       }
@@ -341,7 +453,12 @@ export class EntriesService {
     });
   }
 
-  async endEntry(id: string, endEntryDto: EndEntryDto, autoEnded = false, billedBy?: string) {
+  async endEntry(
+    id: string,
+    endEntryDto: EndEntryDto,
+    autoEnded = false,
+    billedBy?: string,
+  ) {
     const entry = await this.prisma.entry.findUnique({
       where: { id },
       include: { machine: true },
@@ -371,7 +488,12 @@ export class EntriesService {
     const roundedDuration = this.machinesService.roundDuration(durationMinutes);
 
     // Calculate cost based on rounded duration
-    const calculatedCost = await this.machinesService.calculateSessionCost(entry.machineId, roundedDuration, entry.pcNumber);
+    const calculatedCost = await this.machinesService.calculateSessionCost(
+      entry.machineId,
+      roundedDuration,
+      entry.pcNumber,
+      entry.startTime,
+    );
 
     // Determine final amount:
     // 1. If user explicitly provides finalAmount in endEntryDto, use it AS-IS (already includes beverages and discount)
@@ -385,9 +507,10 @@ export class EntriesService {
       // Play time is covered by membership hours; finalAmount was 0 at create, which
       // used to fall through to the "calculate from duration" branch and bill the
       // full play cost (leaving every membership session marked unpaid).
-      finalAmount = endEntryDto.finalAmount && endEntryDto.finalAmount > 0
-        ? endEntryDto.finalAmount
-        : entry.finalAmount || 0;
+      finalAmount =
+        endEntryDto.finalAmount && endEntryDto.finalAmount > 0
+          ? endEntryDto.finalAmount
+          : entry.finalAmount || 0;
     } else if (endEntryDto.finalAmount && endEntryDto.finalAmount > 0) {
       // User explicitly provided amount - treat as complete total (already includes beverages and discount)
       finalAmount = endEntryDto.finalAmount;
@@ -412,50 +535,125 @@ export class EntriesService {
     const newCreditAmount = endEntryDto.creditAmount || 0;
     creditAmount += newCreditAmount;
 
-    // Calculate total actually paid (cash + online + explicit credit)
-    const totalPaid = cashAmount + onlineAmount + creditAmount + (entry.creditPaid || 0);
+    // A customer who logged in on the PC pays from their wallet; anything the
+    // wallet can't cover (e.g. snacks) is left unpaid for the counter
+    let walletAmount = entry.walletAmount || 0;
+    let walletTake = 0;
+    if (entry.walletLogin) {
+      const due =
+        finalAmount -
+        (cashAmount +
+          onlineAmount +
+          creditAmount +
+          (entry.creditPaid || 0) +
+          walletAmount);
+      const wallet = await this.prisma.customer.findUnique({
+        where: { id: entry.customerId },
+        select: { walletBalance: true },
+      });
+      walletTake = Math.max(0, Math.min(due, wallet?.walletBalance ?? 0));
+      walletAmount += walletTake;
+    }
+
+    // Calculate total actually paid (cash + online + explicit credit + wallet)
+    const totalPaid =
+      cashAmount +
+      onlineAmount +
+      creditAmount +
+      (entry.creditPaid || 0) +
+      walletAmount;
 
     const paymentStatus = paymentStatusFor(totalPaid, finalAmount);
+    const points = await this.loyaltyPointsFor(finalAmount);
 
     // Combine notes
     const combinedNotes = [entry.notes, endEntryDto.notes]
       .filter(Boolean)
       .join(' | ');
 
-    return this.prisma.entry.update({
-      where: { id },
-      data: {
-        endTime,
-        duration: durationMinutes,
-        roundedDuration,
-        cost: calculatedCost,
-        finalAmount,
-        ...(billedBy && { billedBy }),
-        paymentType: endEntryDto.paymentType,
-        paymentStatus,
-        cashAmount,
-        onlineAmount,
-        creditAmount,
-        autoEnded,
-        notes: combinedNotes || null,
-      },
-      include: {
-        customer: {
-          select: { id: true, name: true, phone: true },
+    // A member who logged in on the PC had all their hours (up to 12 h) taken at
+    // login; hand back what they didn't play
+    const memberRefund =
+      entry.walletLogin && entry.membershipId && entry.membershipHours
+        ? Math.max(0, entry.membershipHours - durationMinutes / 60)
+        : 0;
+
+    const ended = await this.prisma.$transaction(async (tx) => {
+      if (walletTake > 0) {
+        await tx.customer.update({
+          where: { id: entry.customerId },
+          data: { walletBalance: { decrement: walletTake } },
+        });
+        await tx.walletTransaction.create({
+          data: {
+            customerId: entry.customerId,
+            type: 'session',
+            amount: -walletTake,
+            entryId: id,
+            createdBy: billedBy ?? null,
+          },
+        });
+      }
+      // shortcut: points are earned once at the end; editing the bill later doesn't change them
+      if (points > 0) {
+        await tx.customer.update({
+          where: { id: entry.customerId },
+          data: { loyaltyPoints: { increment: points } },
+        });
+      }
+      return tx.entry.update({
+        where: { id },
+        data: {
+          walletAmount,
+          ...(memberRefund > 0 && {
+            membershipHours: entry.membershipHours! - memberRefund,
+          }),
+          endTime,
+          duration: durationMinutes,
+          roundedDuration,
+          cost: calculatedCost,
+          finalAmount,
+          ...(billedBy && { billedBy }),
+          paymentType: endEntryDto.paymentType,
+          paymentStatus,
+          cashAmount,
+          onlineAmount,
+          creditAmount,
+          autoEnded,
+          notes: combinedNotes || null,
         },
-        machine: {
-          select: {
-            id: true,
-            name: true,
-            type: true,
-            hourlyRate: true,
-            halfHourlyRate: true,
-            packageRates: true,
-            controllerRates: true,
+        include: {
+          customer: {
+            select: { id: true, name: true, phone: true },
+          },
+          machine: {
+            select: {
+              id: true,
+              name: true,
+              type: true,
+              hourlyRate: true,
+              halfHourlyRate: true,
+              packageRates: true,
+              controllerRates: true,
+            },
           },
         },
-      },
+      });
     });
+    if (memberRefund > 0)
+      await this.membershipsService.refundHours(
+        entry.membershipId!,
+        memberRefund,
+      );
+    return ended;
+  }
+
+  /** Loyalty points for a bill (0 when the owner hasn't turned loyalty on). */
+  private async loyaltyPointsFor(amount: number): Promise<number> {
+    const { loyaltyEarnPer } = await this.settingsService.get();
+    return loyaltyEarnPer > 0 && amount > 0
+      ? Math.floor(amount / loyaltyEarnPer)
+      : 0;
   }
 
   async findAll(query: EntryQueryDto) {
@@ -543,7 +741,14 @@ export class EntriesService {
         customer: true,
         machine: true,
         items: {
-          select: { id: true, productId: true, name: true, unitPrice: true, quantity: true, total: true },
+          select: {
+            id: true,
+            productId: true,
+            name: true,
+            unitPrice: true,
+            quantity: true,
+            total: true,
+          },
           orderBy: { createdAt: 'asc' },
         },
         membership: {
@@ -572,7 +777,14 @@ export class EntriesService {
       where: { endTime: null, isDeleted: false },
       include: {
         items: {
-          select: { id: true, productId: true, name: true, unitPrice: true, quantity: true, total: true },
+          select: {
+            id: true,
+            productId: true,
+            name: true,
+            unitPrice: true,
+            quantity: true,
+            total: true,
+          },
           orderBy: { createdAt: 'asc' },
         },
 
@@ -619,7 +831,14 @@ export class EntriesService {
       where: dateFilter,
       include: {
         items: {
-          select: { id: true, productId: true, name: true, unitPrice: true, quantity: true, total: true },
+          select: {
+            id: true,
+            productId: true,
+            name: true,
+            unitPrice: true,
+            quantity: true,
+            total: true,
+          },
           orderBy: { createdAt: 'asc' },
         },
 
@@ -644,7 +863,9 @@ export class EntriesService {
     });
 
     // Get unique customer IDs from entries
-    const customerIds = [...new Set(entries.map(e => e.customerId).filter(Boolean))];
+    const customerIds = [
+      ...new Set(entries.map((e) => e.customerId).filter(Boolean)),
+    ];
 
     // Calculate entry-based credit for all customers in a single query
     const customerCreditMap = new Map<string, number>();
@@ -687,7 +908,9 @@ export class EntriesService {
     const totalEntries = enrichedEntries.length;
 
     // Get active entries count
-    const activeEntries = enrichedEntries.filter((entry) => !entry.endTime).length;
+    const activeEntries = enrichedEntries.filter(
+      (entry) => !entry.endTime,
+    ).length;
 
     // Money taken for the day's sessions, including advances on sessions still
     // running: that cash is already in the drawer, and those bills already count
@@ -725,12 +948,19 @@ export class EntriesService {
     const totalRevenue = cashRevenue + onlineRevenue;
     // The day's business: every bill raised today (paid, unpaid or on credit) plus
     // memberships sold. Credit settled for older sessions is not new business.
-    const billedAmount = enrichedEntries.reduce((sum, e) => sum + (e.finalAmount || 0), 0);
+    const billedAmount = enrichedEntries.reduce(
+      (sum, e) => sum + (e.finalAmount || 0),
+      0,
+    );
     const membershipSold = other.membershipCash + other.membershipOnline;
 
     // Fix: Fill in missing duration if start and end times exist
     const processedEntries = enrichedEntries.map((entry) => {
-      if ((!entry.duration || entry.duration === 0) && entry.startTime && entry.endTime) {
+      if (
+        (!entry.duration || entry.duration === 0) &&
+        entry.startTime &&
+        entry.endTime
+      ) {
         const start = new Date(entry.startTime);
         const end = new Date(entry.endTime);
         const diffMs = end.getTime() - start.getTime();
@@ -760,6 +990,9 @@ export class EntriesService {
         membershipSales: membershipSold,
         membershipCash: other.membershipCash,
         membershipOnline: other.membershipOnline,
+        walletTopUps: other.walletCash + other.walletOnline,
+        walletCash: other.walletCash,
+        walletOnline: other.walletOnline,
       },
       collections: {
         creditPayments: creditPayments.map((p) => ({
@@ -789,7 +1022,10 @@ export class EntriesService {
     const entry = await this.findOne(id);
 
     // When the bill has menu items, the snacks amount comes from them (PUT /items)
-    if (updateData.beveragesAmount !== undefined && (entry as any).items?.length) {
+    if (
+      updateData.beveragesAmount !== undefined &&
+      (entry as any).items?.length
+    ) {
       delete updateData.beveragesAmount;
     }
 
@@ -809,15 +1045,23 @@ export class EntriesService {
       const pcNumber = updateData.pcNumber || entry.pcNumber;
 
       if (predefinedDuration && predefinedDuration > 0) {
-        const roundedDuration = this.machinesService.roundDuration(predefinedDuration);
-        const calculatedCost = await this.machinesService.calculateSessionCost(machineId, roundedDuration, pcNumber);
+        const roundedDuration =
+          this.machinesService.roundDuration(predefinedDuration);
+        const calculatedCost = await this.machinesService.calculateSessionCost(
+          machineId,
+          roundedDuration,
+          pcNumber,
+          updateData.startTime || entry.startTime,
+        );
 
         dataToUpdate.cost = calculatedCost;
         dataToUpdate.roundedDuration = roundedDuration;
         dataToUpdate.duration = predefinedDuration; // Update actual duration field
 
         const startTime = new Date(updateData.startTime || entry.startTime);
-        const newEndTime = new Date(startTime.getTime() + predefinedDuration * 60_000);
+        const newEndTime = new Date(
+          startTime.getTime() + predefinedDuration * 60_000,
+        );
 
         if (entry.endTime && entry.autoEnded && newEndTime > new Date()) {
           // The cron auto-ended this session at its old limit and the operator is
@@ -831,12 +1075,22 @@ export class EntriesService {
         }
 
         // Membership sessions pay in hours: charge/refund the difference
-        if (entry.membershipId && predefinedDuration !== entry.predefinedDuration) {
-          const deltaHours = (predefinedDuration - (entry.predefinedDuration || 0)) / 60;
+        if (
+          entry.membershipId &&
+          predefinedDuration !== entry.predefinedDuration
+        ) {
+          const deltaHours =
+            (predefinedDuration - (entry.predefinedDuration || 0)) / 60;
           if (deltaHours > 0) {
-            await this.membershipsService.deductHours(entry.membershipId, deltaHours);
+            await this.membershipsService.deductHours(
+              entry.membershipId,
+              deltaHours,
+            );
           } else {
-            await this.membershipsService.refundHours(entry.membershipId, -deltaHours);
+            await this.membershipsService.refundHours(
+              entry.membershipId,
+              -deltaHours,
+            );
           }
           dataToUpdate.membershipHours = predefinedDuration / 60;
         }
@@ -850,17 +1104,23 @@ export class EntriesService {
 
     // Recalculate finalAmount if beverages, discount, or duration changed
     // But only if client didn't explicitly provide finalAmount
-    if (needsRecalculation && updateData.finalAmount === undefined && !entry.membershipId) {
-      const effectiveCost = dataToUpdate.cost !== undefined
-        ? dataToUpdate.cost
-        : entry.cost || 0;
-      const beveragesAmount = updateData.beveragesAmount !== undefined
-        ? updateData.beveragesAmount
-        : entry.beveragesAmount || 0;
-      const discountAmount = updateData.discount !== undefined
-        ? updateData.discount
-        : entry.discount || 0;
-      dataToUpdate.finalAmount = Math.max(0, effectiveCost - discountAmount) + beveragesAmount;
+    if (
+      needsRecalculation &&
+      updateData.finalAmount === undefined &&
+      !entry.membershipId
+    ) {
+      const effectiveCost =
+        dataToUpdate.cost !== undefined ? dataToUpdate.cost : entry.cost || 0;
+      const beveragesAmount =
+        updateData.beveragesAmount !== undefined
+          ? updateData.beveragesAmount
+          : entry.beveragesAmount || 0;
+      const discountAmount =
+        updateData.discount !== undefined
+          ? updateData.discount
+          : entry.discount || 0;
+      dataToUpdate.finalAmount =
+        Math.max(0, effectiveCost - discountAmount) + beveragesAmount;
     }
     // If finalAmount IS provided by client, use it as-is (already includes beverages and discount)
 
@@ -892,12 +1152,21 @@ export class EntriesService {
       updateData.predefinedDuration !== undefined;
 
     if (amountsChanged && effectiveFinalAmount !== undefined) {
-      const totalPaid = effectiveCash + effectiveOnline + effectiveCredit + (entry.creditPaid || 0);
-      dataToUpdate.paymentStatus = paymentStatusFor(totalPaid, effectiveFinalAmount);
+      const totalPaid =
+        effectiveCash +
+        effectiveOnline +
+        effectiveCredit +
+        (entry.creditPaid || 0) +
+        (entry.walletAmount || 0);
+      dataToUpdate.paymentStatus = paymentStatusFor(
+        totalPaid,
+        effectiveFinalAmount,
+      );
     }
 
     // Whoever changes the bill amount owns any discount on it
-    if (billedBy && dataToUpdate.finalAmount !== undefined) dataToUpdate.billedBy = billedBy;
+    if (billedBy && dataToUpdate.finalAmount !== undefined)
+      dataToUpdate.billedBy = billedBy;
 
     // Allow updating ended entries (for PC number, beverages, notes, payment)
     return this.prisma.entry.update({
@@ -927,34 +1196,54 @@ export class EntriesService {
    * the snacks amount is recalculated and the bill follows it.
    */
   async setItems(id: string, inputs: EntryItemInputDto[]) {
-    const entry = await this.prisma.entry.findUnique({ where: { id }, include: { items: true } });
+    const entry = await this.prisma.entry.findUnique({
+      where: { id },
+      include: { items: true },
+    });
     if (!entry) throw new NotFoundException('Entry not found');
     if (entry.isDeleted) throw new BadRequestException('Entry is deleted');
 
     await this.prisma.$transaction(async (tx) => {
       const before: ItemLine[] = entry.items.map((i) => ({
-        productId: i.productId, name: i.name, unitPrice: i.unitPrice, unitCost: i.unitCost, quantity: i.quantity, total: i.total,
+        productId: i.productId,
+        name: i.name,
+        unitPrice: i.unitPrice,
+        unitCost: i.unitCost,
+        quantity: i.quantity,
+        total: i.total,
       }));
       const after = await this.productsService.buildLines(tx, inputs, before);
       await this.productsService.applyStockDiff(tx, id, before, after);
       await tx.entryItem.deleteMany({ where: { entryId: id } });
-      if (after.length) await tx.entryItem.createMany({ data: after.map((l) => ({ ...l, entryId: id })) });
+      if (after.length)
+        await tx.entryItem.createMany({
+          data: after.map((l) => ({ ...l, entryId: id })),
+        });
 
       const newBeverages = after.reduce((sum, l) => sum + l.total, 0);
       const delta = newBeverages - (entry.beveragesAmount || 0);
       let finalAmount = entry.finalAmount;
-      if (entry.membershipId) finalAmount = newBeverages; // play is covered by hours
-      else if (entry.finalAmount > 0) finalAmount = Math.max(0, entry.finalAmount + delta);
+      if (entry.membershipId)
+        finalAmount = newBeverages; // play is covered by hours
+      else if (entry.finalAmount > 0)
+        finalAmount = Math.max(0, entry.finalAmount + delta);
       else if (entry.endTime) finalAmount = newBeverages;
       // Open-ended running sessions keep 0; ending adds the snacks amount
 
-      const totalPaid = entry.cashAmount + entry.onlineAmount + entry.creditAmount + (entry.creditPaid || 0);
+      const totalPaid =
+        entry.cashAmount +
+        entry.onlineAmount +
+        entry.creditAmount +
+        (entry.creditPaid || 0) +
+        (entry.walletAmount || 0);
       await tx.entry.update({
         where: { id },
         data: {
           beveragesAmount: newBeverages,
           finalAmount,
-          ...((entry.endTime || entry.membershipId) && { paymentStatus: paymentStatusFor(totalPaid, finalAmount) }),
+          ...((entry.endTime || entry.membershipId) && {
+            paymentStatus: paymentStatusFor(totalPaid, finalAmount),
+          }),
         },
       });
     });
@@ -969,10 +1258,33 @@ export class EntriesService {
 
     // Give the membership its hours back; they were deducted when the entry was created
     if (!entry.isDeleted && entry.membershipId && entry.membershipHours) {
-      await this.membershipsService.refundHours(entry.membershipId, entry.membershipHours);
+      await this.membershipsService.refundHours(
+        entry.membershipId,
+        entry.membershipHours,
+      );
     }
     // Snacks go back on the shelf
-    if (!entry.isDeleted) await this.productsService.moveEntryStock(id, 'return');
+    if (!entry.isDeleted)
+      await this.productsService.moveEntryStock(id, 'return');
+    // Wallet money paid for a deleted session goes back to the wallet; restoring leaves it unpaid
+    if (!entry.isDeleted && entry.walletAmount > 0) {
+      await this.prisma.$transaction([
+        this.prisma.customer.update({
+          where: { id: entry.customerId },
+          data: { walletBalance: { increment: entry.walletAmount } },
+        }),
+        this.prisma.walletTransaction.create({
+          data: {
+            customerId: entry.customerId,
+            type: 'refund',
+            amount: entry.walletAmount,
+            entryId: id,
+            notes: 'Session deleted',
+          },
+        }),
+        this.prisma.entry.update({ where: { id }, data: { walletAmount: 0 } }),
+      ]);
+    }
 
     return this.prisma.entry.update({
       where: { id },
@@ -1055,7 +1367,10 @@ export class EntriesService {
 
     // Re-take the hours and stock returned on soft delete
     if (entry.membershipId && entry.membershipHours) {
-      await this.membershipsService.deductHours(entry.membershipId, entry.membershipHours);
+      await this.membershipsService.deductHours(
+        entry.membershipId,
+        entry.membershipHours,
+      );
     }
     await this.productsService.moveEntryStock(id, 'sale');
 
@@ -1068,22 +1383,6 @@ export class EntriesService {
     });
   }
 
-  async delete(id: string) {
-    const entry = await this.findOne(id);
-
-    // Note: pendingCredit is calculated dynamically from entries, no need to update customer table
-
-    // Soft-deleted entries were already refunded
-    if (!entry.isDeleted && entry.membershipId && entry.membershipHours) {
-      await this.membershipsService.refundHours(entry.membershipId, entry.membershipHours);
-    }
-    if (!entry.isDeleted) await this.productsService.moveEntryStock(id, 'return');
-
-    return this.prisma.entry.delete({
-      where: { id },
-    });
-  }
-
   async updatePayment(id: string, updatePaymentDto: UpdatePaymentDto) {
     const entry = await this.findOne(id);
 
@@ -1092,7 +1391,8 @@ export class EntriesService {
       updatePaymentDto.cashAmount +
       updatePaymentDto.onlineAmount +
       updatePaymentDto.creditAmount +
-      (entry.creditPaid || 0);
+      (entry.creditPaid || 0) +
+      (entry.walletAmount || 0);
 
     const paymentStatus = paymentStatusFor(totalPaid, entry.finalAmount);
 
@@ -1125,14 +1425,8 @@ export class EntriesService {
   }
 
   async exportToCsv(query: EntryQueryDto): Promise<string> {
-    const {
-      date,
-      startDate,
-      endDate,
-      customerId,
-      machineId,
-      paymentType,
-    } = query;
+    const { date, startDate, endDate, customerId, machineId, paymentType } =
+      query;
 
     const where: any = { isDeleted: false };
 
@@ -1173,23 +1467,23 @@ export class EntriesService {
     const formattedEntries = entries.map((entry) => ({
       'Customer Name': entry.customer?.name || '',
       'Customer Phone': entry.customer?.phone || '',
-      'Machine': entry.machine?.name || '',
+      Machine: entry.machine?.name || '',
       'Machine Type': entry.machine?.type || '',
       'Start Time': entry.startTime.toISOString(),
       'End Time': entry.endTime ? entry.endTime.toISOString() : 'Active',
       'Duration (min)': entry.duration || '',
       'PC/Unit Number': entry.pcNumber || '',
-      'Cost': entry.cost || 0,
-      'Beverages': entry.beveragesAmount || 0,
+      Cost: entry.cost || 0,
+      Beverages: entry.beveragesAmount || 0,
       'Final Amount': entry.finalAmount,
       'Cash Amount': entry.cashAmount,
       'Online Amount': entry.onlineAmount,
       'Credit Amount': entry.creditAmount,
       'Payment Status': entry.paymentStatus || '',
-      'Membership': entry.membership?.plan?.name || '',
+      Membership: entry.membership?.plan?.name || '',
       'Membership Hours': entry.membershipHours || '',
       'Auto Ended': entry.autoEnded ? 'Yes' : 'No',
-      'Notes': entry.notes || '',
+      Notes: entry.notes || '',
     }));
 
     // Convert to CSV
@@ -1256,15 +1550,21 @@ export class EntriesService {
         const roundedDuration = this.machinesService.roundDuration(
           entry.predefinedDuration,
         );
-        const calculatedCost = await this.machinesService.calculateSessionCost(entry.machineId, roundedDuration, entry.pcNumber);
+        const calculatedCost = await this.machinesService.calculateSessionCost(
+          entry.machineId,
+          roundedDuration,
+          entry.pcNumber,
+          entry.startTime,
+        );
 
         // Keep the amount agreed at create (it may have been edited by the operator);
         // recalculate only when none was stored. Membership sessions stay at 0.
         const discount = entry.discount || 0;
         const beveragesAmount = entry.beveragesAmount || 0;
-        const finalAmountWithAdjustments = entry.membershipId || entry.finalAmount > 0
-          ? entry.finalAmount
-          : Math.max(0, calculatedCost - discount) + beveragesAmount;
+        const finalAmountWithAdjustments =
+          entry.membershipId || entry.finalAmount > 0
+            ? entry.finalAmount
+            : Math.max(0, calculatedCost - discount) + beveragesAmount;
 
         // Pass the complete final amount (play cost - discount + beverages)
         const ended = await this.endEntry(
