@@ -83,6 +83,9 @@ export function amountDue(e: {
 // Same 12 h cap as a wallet login
 const MAX_LOGIN_MINUTES = 720;
 const LOGIN_LOCK_MS = 5 * 60_000;
+const REQUEST_MINUTES = [30, 60, 120];
+const REQUEST_TTL_MS = 15 * 60_000; // an unanswered request from the lock screen expires
+const STAFF_UNLOCK_MINUTES = 30;
 
 export const COMMAND_TYPES = [
   'shutdown',
@@ -118,6 +121,16 @@ export class SwapPcDto {
 export class AgentLoginDto extends AgentUnitDto {
   @IsString() @MaxLength(20) phone: string;
   @Matches(/^\d{4,6}$/, { message: 'PIN is 4 to 6 digits' }) pin: string;
+}
+
+export class TimeRequestDto extends AgentUnitDto {
+  @IsIn(REQUEST_MINUTES) minutes: number;
+  @IsOptional() @IsString() @MaxLength(40) name?: string;
+}
+
+export class StaffLoginDto extends AgentUnitDto {
+  @IsString() @MaxLength(60) username: string;
+  @IsString() @MaxLength(100) password: string;
 }
 
 export class ChatDto extends AgentUnitDto {
@@ -262,6 +275,7 @@ export class PcAgentsService {
   private watchers = new Map<string, { until: number; control: boolean }>();
   private inputs = new Map<string, InputEvent[]>();
   private loginFails = new Map<string, { count: number; until: number }>();
+  private requests = new Map<string, { minutes: number; name: string | null; at: number }>();
   // Wake-on-LAN needs the MAC while the PC is off, so these are kept in system_settings
   private macs: Record<string, string> | null = null;
 
@@ -435,6 +449,8 @@ export class PcAgentsService {
       (c) => now - c.at < COMMAND_TTL_MS,
     );
     this.queue.delete(key);
+    if (entry) this.requests.delete(key);
+    const request = pcControl ? this.openRequest(key, now) : null;
 
     return {
       ...pcState(
@@ -458,6 +474,10 @@ export class PcAgentsService {
       },
       watch: pcControl && this.isWatched(key, now),
       chat: (this.chats.get(key) ?? []).slice(-20),
+      request: request && {
+        minutes: request.minutes,
+        at: new Date(request.at).toISOString(),
+      },
     };
   }
 
@@ -517,13 +537,7 @@ export class PcAgentsService {
       !customer?.pinHash ||
       !(await bcrypt.compare(dto.pin, customer.pinHash))
     ) {
-      const count = (fails?.count ?? 0) + 1;
-      this.loginFails.set(
-        fk,
-        count >= LOGIN_TRIES
-          ? { count: 0, until: Date.now() + LOGIN_LOCK_MS }
-          : { count, until: 0 },
-      );
+      this.failedTry(fk);
       throw new UnauthorizedException('Wrong phone number or PIN');
     }
     this.loginFails.delete(fk);
@@ -788,6 +802,93 @@ export class PcAgentsService {
     return { ok: true };
   }
 
+  private failedTry(fk: string) {
+    const count = (this.loginFails.get(fk)?.count ?? 0) + 1;
+    this.loginFails.set(
+      fk,
+      count >= LOGIN_TRIES
+        ? { count: 0, until: Date.now() + LOGIN_LOCK_MS }
+        : { count, until: 0 },
+    );
+  }
+
+  /** Staff unlock a PC from its lock screen with their CRM login. */
+  async staffLogin(dto: StaffLoginDto) {
+    const fk = `staff:${unitKey(dto.machineId, dto.pcNumber)}`;
+    if ((this.loginFails.get(fk)?.until ?? 0) > Date.now())
+      throw new ForbiddenException('Too many wrong tries. Wait 5 minutes.');
+    const user = await this.prisma.user.findUnique({
+      where: { username: dto.username.trim() },
+      select: { username: true, password: true, isActive: true },
+    });
+    if (!user?.isActive || !(await bcrypt.compare(dto.password, user.password))) {
+      this.failedTry(fk);
+      throw new UnauthorizedException('Wrong username or password');
+    }
+    this.loginFails.delete(fk);
+    return { ok: true, username: user.username, minutes: STAFF_UNLOCK_MINUTES };
+  }
+
+  // ─── Time requests from the lock screen ─────────────────────────────────
+
+  private openRequest(key: string, now = Date.now()) {
+    const r = this.requests.get(key);
+    if (r && now - r.at > REQUEST_TTL_MS) this.requests.delete(key);
+    return this.requests.get(key) ?? null;
+  }
+
+  async requestTime(dto: TimeRequestDto) {
+    if (!(await this.settings.get()).pcControl)
+      throw new ForbiddenException('PC control is turned off. Ask at the counter.');
+    await this.machineOrThrow(dto.machineId);
+    if (await this.runningOn(dto.machineId, dto.pcNumber))
+      throw new BadRequestException('This PC already has a session');
+    this.requests.set(unitKey(dto.machineId, dto.pcNumber), {
+      minutes: dto.minutes,
+      name: dto.name?.trim() || null,
+      at: Date.now(),
+    });
+    return { ok: true };
+  }
+
+  cancelRequest(dto: AgentUnitDto) {
+    this.requests.delete(unitKey(dto.machineId, dto.pcNumber));
+    return { ok: true };
+  }
+
+  /** Waiting requests, oldest first; one whose session has started is dropped. */
+  async pendingRequests() {
+    if (!this.requests.size) return [];
+    const machines = await this.pcMachines();
+    const running = await this.runningEntries(machines.map((m) => m.id));
+    const now = Date.now();
+    const list: { machineId: string; machineName: string; pcNumber: string; minutes: number; name: string | null; at: string }[] = [];
+    for (const key of [...this.requests.keys()]) {
+      const r = this.openRequest(key, now);
+      const cut = key.indexOf(':');
+      const machineId = key.slice(0, cut);
+      const pcNumber = key.slice(cut + 1);
+      const machine = machines.find((m) => m.id === machineId);
+      const started = running.some(
+        (e) => e.machineId === machineId && (e.pcNumber ?? '').trim() === pcNumber,
+      );
+      if (!r || !machine || started) {
+        this.requests.delete(key);
+        continue;
+      }
+      list.push({ machineId, machineName: machine.name, pcNumber, minutes: r.minutes, name: r.name, at: new Date(r.at).toISOString() });
+    }
+    return list.sort((a, b) => a.at.localeCompare(b.at));
+  }
+
+  declineRequest(dto: AgentUnitDto) {
+    const key = unitKey(dto.machineId, dto.pcNumber);
+    // The lock screen shows counter messages, so the customer sees the answer
+    if (this.requests.delete(key))
+      this.addChat(key, 'staff', 'The counter declined your request. Please ask at the counter.');
+    return { ok: true };
+  }
+
   private enqueue(key: string, type: QueuedType, text?: string) {
     const list = this.queue.get(key) ?? [];
     list.push({
@@ -939,6 +1040,24 @@ export class AgentController {
   chat(@Body() dto: ChatDto) {
     return this.agents.chatFromPc(dto);
   }
+
+  @Post('request')
+  @ApiOperation({ summary: 'Customer asks the counter for 30, 60 or 120 minutes from the lock screen' })
+  request(@Body() dto: TimeRequestDto) {
+    return this.agents.requestTime(dto);
+  }
+
+  @Post('request/cancel')
+  @ApiOperation({ summary: 'Customer withdraws their time request' })
+  cancelRequest(@Body() dto: AgentUnitDto) {
+    return this.agents.cancelRequest(dto);
+  }
+
+  @Post('staff-login')
+  @ApiOperation({ summary: 'Staff unlock the PC for 30 minutes with their CRM login' })
+  staffLogin(@Body() dto: StaffLoginDto) {
+    return this.agents.staffLogin(dto);
+  }
 }
 
 @ApiTags('PC agents')
@@ -974,6 +1093,18 @@ export class PcAgentsController {
   @ApiOperation({ summary: 'Reply to a PC from the counter' })
   chat(@Body() dto: ChatDto) {
     return this.agents.chatFromStaff(dto);
+  }
+
+  @Get('requests')
+  @ApiOperation({ summary: 'Time requests waiting from PC lock screens' })
+  requests() {
+    return this.agents.pendingRequests();
+  }
+
+  @Post('requests/decline')
+  @ApiOperation({ summary: 'Turn down a time request; the PC is told' })
+  declineRequest(@Body() dto: AgentUnitDto) {
+    return this.agents.declineRequest(dto);
   }
 
   @Post('chat/read')
