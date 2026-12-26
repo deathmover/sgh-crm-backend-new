@@ -23,6 +23,7 @@ import { Cron, CronExpression } from '@nestjs/schedule';
 import { ApiBearerAuth, ApiOperation, ApiTags } from '@nestjs/swagger';
 import {
   ArrayMaxSize,
+  ArrayMinSize,
   IsArray,
   IsBoolean,
   IsIn,
@@ -34,7 +35,9 @@ import {
   Max,
   MaxLength,
   Min,
+  ValidateNested,
 } from 'class-validator';
+import { Type } from 'class-transformer';
 import * as bcrypt from 'bcrypt';
 import type { Request, Response } from 'express';
 import { PrismaService } from '../../config/database.config';
@@ -56,10 +59,21 @@ import {
 import { parsePcOptions, PcOptionsDto, type PcOptions } from './pc-options';
 import { pcState, type RunningEntry } from './pc-state';
 import { wake } from './wake-on-lan';
+import { cleanHardware, cleanPeripherals, hardwareChanges, healthWarnings, idleToShutDown, unplugged, type Hardware, type Peripherals } from './pc-watch';
+import type { EntryItemInputDto } from '../products/dto/product.dto';
 
 const KEY_SETTING = 'pc_agent_key';
 const OPTIONS_SETTING = 'pc_options';
 const MACS_SETTING = 'pc_macs';
+const DEVICES_SETTING = 'pc_devices';
+const PARTS_SETTING = 'pc_parts'; // each PC's last known hardware and plugged-in devices
+const ALERTS_SETTING = 'pc_alerts'; // open theft / hardware alerts, so a CRM restart keeps them
+const MAX_ALERTS = 50;
+const AFTER_SESSION_MS = 60 * 60_000; // an unplug this soon after a session is pinned on that customer
+const ORDER_TTL_MS = 30 * 60_000;
+const UPDATE_SEND_MS = 60 * 60_000; // PCs that come online this long after the update time still get told
+const UPDATE_RUN_MS = 2 * 60 * 60_000; // then free PCs are shut down again
+const MAX_PENDING_DEVICES = 100; // unassigned agents kept; the oldest go first
 const ONLINE_MS = 15_000; // agents poll every 3 s
 const COMMAND_TTL_MS = 2 * 60_000; // a PC that was off shouldn't shut down when it comes back
 const WATCH_MS = 10_000; // the screen viewer asks for a frame at least this often
@@ -95,21 +109,48 @@ export const COMMAND_TYPES = [
   'killapps',
   'cleanup',
   'wake',
+  'updates',
 ] as const;
 type CommandType = (typeof COMMAND_TYPES)[number];
 type QueuedType = Exclude<CommandType, 'maintenance' | 'wake'>;
 
+const DEVICE_ID = /^[A-Za-z0-9-]{16,64}$/;
+
+/** A newly installed agent introducing itself (no key yet) */
+export class AgentRegisterDto {
+  @Matches(DEVICE_ID) deviceId: string;
+  @IsString() @MaxLength(64) hostname: string;
+}
+
 export class AgentPollDto {
   @IsString() @MaxLength(40) machineId: string;
   @IsString() @MaxLength(20) pcNumber: string;
+  @IsOptional() @Matches(DEVICE_ID) deviceId?: string;
+  @IsOptional() @IsString() @MaxLength(64) hostname?: string;
   @IsOptional() @IsString() @MaxLength(20) version?: string;
   /** Health numbers; cleaned by pcStats() */
   @IsOptional() @IsObject() stats?: Record<string, unknown>;
+  /** Parts and plugged-in devices; cleaned in pc-watch.ts */
+  @IsOptional() @IsObject() hardware?: Record<string, unknown>;
+  @IsOptional() @IsObject() peripherals?: Record<string, unknown>;
 }
 
 export class AgentUnitDto {
   @IsString() @MaxLength(40) machineId: string;
   @IsString() @MaxLength(20) pcNumber: string;
+}
+
+class OrderLineDto {
+  @IsString() @MaxLength(40) productId: string;
+  @IsInt() @Min(1) @Max(20) quantity: number;
+}
+
+export class OrderDto extends AgentUnitDto {
+  @IsArray() @ArrayMinSize(1) @ArrayMaxSize(20) @ValidateNested({ each: true }) @Type(() => OrderLineDto) items: OrderLineDto[];
+}
+
+export class AlertIdDto {
+  @IsString() @MaxLength(20) id: string;
 }
 
 export class SwapPcDto {
@@ -131,6 +172,18 @@ export class TimeRequestDto extends AgentUnitDto {
 export class StaffLoginDto extends AgentUnitDto {
   @IsString() @MaxLength(60) username: string;
   @IsString() @MaxLength(100) password: string;
+}
+
+export class AssignDeviceDto extends AgentUnitDto {
+  @Matches(DEVICE_ID) deviceId: string;
+}
+
+export class DeviceDto {
+  @Matches(DEVICE_ID) deviceId: string;
+}
+
+export class DownloadsDto extends AgentUnitDto {
+  @IsBoolean() allow: boolean;
 }
 
 export class ChatDto extends AgentUnitDto {
@@ -160,6 +213,7 @@ export interface PcStats {
   diskFreeGb: number | null;
   gpuTemp: number | null; // °C (NVIDIA only)
   gpuLoad: number | null; // %
+  cpuTemp: number | null; // °C, only where Windows exposes a thermal sensor
   uptimeHours: number | null;
   mac: string | null;
 }
@@ -186,6 +240,7 @@ export function pcStats(
     diskFreeGb: num(raw.diskFreeGb, 100_000),
     gpuTemp: num(raw.gpuTemp, 150),
     gpuLoad: num(raw.gpuLoad, 100),
+    cpuTemp: num(raw.cpuTemp, 150),
     uptimeHours: num(raw.uptimeHours, 100_000),
     mac,
   };
@@ -250,6 +305,25 @@ interface ChatMessage {
   at: string;
 }
 
+export interface PcAlert {
+  id: string;
+  key: string;
+  kind: 'peripheral' | 'hardware';
+  lines: string[];
+  /** "during Rahul's session" / "after Rahul's session (ended 14:30)" / null */
+  context: string | null;
+  at: string;
+  /** hardware only: what the PC has now, kept as normal once staff accept it */
+  hardware?: Hardware;
+}
+
+interface SnackOrder {
+  entryId: string;
+  customerName: string | null;
+  items: { productId: string; name: string; price: number; quantity: number }[];
+  at: number;
+}
+
 const unitKey = (machineId: string, pcNumber: string) =>
   `${machineId}:${pcNumber.trim()}`;
 const hhmm = (d: Date) =>
@@ -276,8 +350,21 @@ export class PcAgentsService {
   private inputs = new Map<string, InputEvent[]>();
   private loginFails = new Map<string, { count: number; until: number }>();
   private requests = new Map<string, { minutes: number; name: string | null; at: number }>();
+  // PC → the session (entry id) staff let download; ends with that session
+  private downloads = new Map<string, string>();
+  // Agents by device id, with the PC staff gave them; kept in system_settings
+  private devices: Record<string, { hostname: string; machineId?: string; pcNumber?: string; firstSeen: string }> | null = null;
+  private deviceSeen = new Map<string, { at: number; ip: string | null }>();
   // Wake-on-LAN needs the MAC while the PC is off, so these are kept in system_settings
   private macs: Record<string, string> | null = null;
+  private parts: Record<string, { hardware?: Hardware; peripherals?: Peripherals }> | null = null;
+  private alerts: PcAlert[] | null = null;
+  private orders = new Map<string, SnackOrder>();
+  // Idle shutdown: when each PC's last session ended (only while it stays free)
+  private freeSince = new Map<string, number>();
+  private lastState = new Map<string, string>();
+  // shortcut: tonight's game-update run lives in memory; a CRM restart during the run skips its shutdown
+  private updateRun: { startedAt: number; sent: Set<string> } | null = null;
 
   constructor(
     private prisma: PrismaService,
@@ -336,8 +423,12 @@ export class PcAgentsService {
       cleanup: dto.cleanup,
       wakeAt: dto.wakeAt || null,
       shutdownAt: dto.shutdownAt || null,
+      idleShutdownMinutes: dto.idleShutdownMinutes ?? null,
+      restartAt: dto.restartAt || null,
+      updatesAt: dto.updatesAt || null,
       walletLogin: dto.walletLogin,
       payLater: dto.payLater,
+      snackOrders: dto.snackOrders ?? true,
     };
     await this.saveSetting(OPTIONS_SETTING, JSON.stringify(clean));
     return clean;
@@ -438,6 +529,7 @@ export class PcAgentsService {
     const stats = pcStats(dto.stats);
     this.seen.set(key, { at: now, version: dto.version ?? null, ip, stats });
     await this.rememberMac(key, stats?.mac ?? null);
+    const assignment = dto.deviceId ? await this.trackDevice(dto, ip) : undefined;
 
     const [{ cafeName, pcControl }, entry, options] = await Promise.all([
       this.settings.get(),
@@ -451,14 +543,16 @@ export class PcAgentsService {
     this.queue.delete(key);
     if (entry) this.requests.delete(key);
     const request = pcControl ? this.openRequest(key, now) : null;
+    await this.watchParts(key, dto, entry, (this.maintenance.get(key) ?? 0) > now);
+    const order = this.openOrder(key, entry?.id ?? null, now);
+
+    const st = pcState(pcControl, entry as RunningEntry | null, this.maintenance.get(key), now);
+    if (st.state !== 'locked') this.freeSince.delete(key);
+    else if (this.lastState.get(key) === 'playing') this.freeSince.set(key, now);
+    this.lastState.set(key, st.state);
 
     return {
-      ...pcState(
-        pcControl,
-        entry as RunningEntry | null,
-        this.maintenance.get(key),
-        now,
-      ),
+      ...st,
       cafeName,
       machineName: machine.name,
       // Agents count down against this, so a PC with a wrong clock still locks on time
@@ -471,6 +565,7 @@ export class PcAgentsService {
         blockedApps: options.blockedApps,
         cleanup: options.cleanup,
         walletLogin: pcControl && options.walletLogin,
+        snackOrders: pcControl && options.snackOrders,
       },
       watch: pcControl && this.isWatched(key, now),
       chat: (this.chats.get(key) ?? []).slice(-20),
@@ -478,6 +573,14 @@ export class PcAgentsService {
         minutes: request.minutes,
         at: new Date(request.at).toISOString(),
       },
+      downloadsAllowed: pcControl && this.downloadsAllowed(key, entry),
+      order: order && {
+        at: new Date(order.at).toISOString(),
+        total: order.items.reduce((n, i) => n + i.price * i.quantity, 0),
+        items: order.items.map((i) => ({ name: i.name, quantity: i.quantity })),
+      },
+      // The PC staff gave this device in the CRM; the agent switches to it (null: none any more)
+      ...(assignment !== undefined && { assignment }),
     };
   }
 
@@ -707,17 +810,22 @@ export class PcAgentsService {
 
   /** Every PC with its agent, health, chat and session, for the CRM's PCs page. */
   async list() {
-    const [{ pcControl }, machines, macs] = await Promise.all([
+    const [{ pcControl }, machines, macs, devices] = await Promise.all([
       this.settings.get(),
       this.pcMachines(),
       this.loadMacs(),
+      this.loadDevices(),
     ]);
     const running = await this.runningEntries(machines.map((m) => m.id));
     const now = Date.now();
 
     const groups = await Promise.all(
       machines.map(async (m) => {
-        const numbers = (await this.machines.getPcs(m.id)).numbers;
+        // A PC given to an agent shows even if it isn't in the category's list yet
+        const assigned = Object.values(devices).filter((d) => d.machineId === m.id && d.pcNumber).map((d) => d.pcNumber!);
+        const numbers = [...new Set([...(await this.machines.getPcs(m.id)).numbers, ...assigned])].sort((a, b) =>
+          a.localeCompare(b, undefined, { numeric: true }),
+        );
         return {
           machineId: m.id,
           machineName: m.name,
@@ -738,7 +846,10 @@ export class PcAgentsService {
               agentVersion: hb?.version ?? null,
               ip: hb?.ip ?? null,
               stats: hb?.stats ?? null,
+              warnings: hb && now - hb.at < ONLINE_MS ? healthWarnings(hb.stats) : [],
               canWake: !!macs[key],
+              hostname: Object.values(devices).find((d) => d.machineId === m.id && d.pcNumber === pcNumber)?.hostname ?? null,
+              downloadsAllowed: this.downloadsAllowed(key, entry),
               chat: (this.chats.get(key) ?? []).slice(-20),
               unread: this.unread.get(key) ?? 0,
               ...pcState(
@@ -829,6 +940,150 @@ export class PcAgentsService {
     return { ok: true, username: user.username, minutes: STAFF_UNLOCK_MINUTES };
   }
 
+  // ─── Devices: automatic setup ───────────────────────────────────────────
+
+  private async loadDevices() {
+    if (!this.devices) {
+      try {
+        this.devices = JSON.parse((await this.setting(DEVICES_SETTING))?.value || '{}');
+      } catch {
+        this.devices = {};
+      }
+    }
+    return this.devices!;
+  }
+
+  private saveDevices() {
+    return this.saveSetting(DEVICES_SETTING, JSON.stringify(this.devices ?? {}));
+  }
+
+  /**
+   * A newly installed agent introduces itself with a random device id and the PC's Windows name.
+   * It is listed in the CRM until staff give it a PC; only then does it get the agent key.
+   */
+  async register(dto: AgentRegisterDto, ip: string | null) {
+    const devices = await this.loadDevices();
+    const hostname = dto.hostname.trim() || 'PC';
+    this.deviceSeen.set(dto.deviceId, { at: Date.now(), ip });
+    let d = devices[dto.deviceId];
+    if (!d) {
+      const pending = Object.entries(devices)
+        .filter(([, v]) => !v.machineId)
+        .sort(([, a], [, b]) => a.firstSeen.localeCompare(b.firstSeen));
+      for (const [id] of pending.slice(0, Math.max(0, pending.length - MAX_PENDING_DEVICES + 1))) delete devices[id];
+      d = devices[dto.deviceId] = { hostname, firstSeen: new Date().toISOString() };
+      await this.saveDevices();
+    } else if (d.hostname !== hostname) {
+      d.hostname = hostname;
+      await this.saveDevices();
+    }
+    if (!d.machineId || !d.pcNumber) return { status: 'pending' as const };
+    const machine = await this.prisma.machine.findUnique({ where: { id: d.machineId }, select: { name: true } });
+    return {
+      status: 'assigned' as const,
+      key: await this.agentKey(),
+      machineId: d.machineId,
+      pcNumber: d.pcNumber,
+      machineName: machine?.name ?? '',
+    };
+  }
+
+  /** Called on each poll that carries a device id; returns the PC staff assigned (null: none). */
+  private async trackDevice(dto: AgentPollDto, ip: string | null) {
+    const id = dto.deviceId!;
+    const devices = await this.loadDevices();
+    this.deviceSeen.set(id, { at: Date.now(), ip });
+    let d = devices[id];
+    if (!d) {
+      // An agent set up by hand before automatic setup: keep the PC it already uses
+      d = devices[id] = { hostname: dto.hostname?.trim() || 'PC', machineId: dto.machineId, pcNumber: dto.pcNumber.trim(), firstSeen: new Date().toISOString() };
+      await this.saveDevices();
+    } else if (dto.hostname && d.hostname !== dto.hostname.trim()) {
+      d.hostname = dto.hostname.trim();
+      await this.saveDevices();
+    }
+    if (!d.machineId || !d.pcNumber) return null;
+    const same = d.machineId === dto.machineId;
+    const machineName = same ? null : (await this.prisma.machine.findUnique({ where: { id: d.machineId }, select: { name: true } }))?.name;
+    return { machineId: d.machineId, pcNumber: d.pcNumber, ...(machineName != null && { machineName }) };
+  }
+
+  async listDevices() {
+    const [devices, machines] = await Promise.all([this.loadDevices(), this.pcMachines()]);
+    const now = Date.now();
+    return Object.entries(devices)
+      .map(([deviceId, d]) => {
+        const seen = this.deviceSeen.get(deviceId);
+        return {
+          deviceId,
+          hostname: d.hostname,
+          ip: seen?.ip?.replace(/^::ffff:/, '') ?? null,
+          online: !!seen && now - seen.at < ONLINE_MS,
+          lastSeen: seen ? new Date(seen.at).toISOString() : null,
+          firstSeen: d.firstSeen,
+          machineId: d.machineId ?? null,
+          machineName: machines.find((m) => m.id === d.machineId)?.name ?? null,
+          pcNumber: d.pcNumber ?? null,
+        };
+      })
+      .sort((a, b) => Number(!!a.machineId) - Number(!!b.machineId) || a.hostname.localeCompare(b.hostname));
+  }
+
+  /** Gives a device a PC; whichever device had that PC loses it (and goes back to waiting). */
+  async assignDevice(dto: AssignDeviceDto) {
+    const devices = await this.loadDevices();
+    const d = devices[dto.deviceId];
+    if (!d) throw new BadRequestException('That PC is no longer listed. Refresh the page.');
+    if (!(await this.pcMachines()).some((m) => m.id === dto.machineId))
+      throw new BadRequestException('Pick a PC category');
+    const pc = dto.pcNumber.trim();
+    if (!pc) throw new BadRequestException('Enter a PC number');
+    // Only the owner's list in Settings is binding; numbers guessed from history can miss a PC never used yet
+    const { numbers, source } = await this.machines.getPcs(dto.machineId);
+    if (source === 'settings' && !numbers.includes(pc))
+      throw new BadRequestException(`PC ${pc} isn't in that category's PC numbers (Settings)`);
+    for (const [id, other] of Object.entries(devices)) {
+      if (id !== dto.deviceId && other.machineId === dto.machineId && other.pcNumber === pc) {
+        delete other.machineId;
+        delete other.pcNumber;
+      }
+    }
+    d.machineId = dto.machineId;
+    d.pcNumber = pc;
+    await this.saveDevices();
+    return { ok: true };
+  }
+
+  /** Drops a device from the list (e.g. a PC that was replaced). One still running shows up again. */
+  async forgetDevice(dto: DeviceDto) {
+    const devices = await this.loadDevices();
+    delete devices[dto.deviceId];
+    this.deviceSeen.delete(dto.deviceId);
+    await this.saveDevices();
+    return { ok: true };
+  }
+
+  // ─── Downloads ──────────────────────────────────────────────────────────
+
+  private downloadsAllowed(key: string, entry: { id: string } | null) {
+    const id = this.downloads.get(key);
+    if (id && id !== entry?.id) this.downloads.delete(key);
+    return !!entry && id === entry.id;
+  }
+
+  /** Lets the customer on this PC download files until their session ends. */
+  async setDownloads(dto: DownloadsDto) {
+    const key = unitKey(dto.machineId, dto.pcNumber);
+    if (!dto.allow) {
+      this.downloads.delete(key);
+      return { ok: true };
+    }
+    const entry = await this.runningOn(dto.machineId, dto.pcNumber);
+    if (!entry) throw new BadRequestException('Start a session on this PC first');
+    this.downloads.set(key, entry.id);
+    return { ok: true };
+  }
+
   // ─── Time requests from the lock screen ─────────────────────────────────
 
   private openRequest(key: string, now = Date.now()) {
@@ -886,6 +1141,202 @@ export class PcAgentsService {
     // The lock screen shows counter messages, so the customer sees the answer
     if (this.requests.delete(key))
       this.addChat(key, 'staff', 'The counter declined your request. Please ask at the counter.');
+    return { ok: true };
+  }
+
+  // ─── Theft and hardware watch ───────────────────────────────────────────
+
+  private async loadParts() {
+    this.parts ??= JSON.parse((await this.setting(PARTS_SETTING))?.value ?? '{}') as NonNullable<typeof this.parts>;
+    return this.parts;
+  }
+
+  private async loadAlerts() {
+    this.alerts ??= JSON.parse((await this.setting(ALERTS_SETTING))?.value ?? '[]') as PcAlert[];
+    return this.alerts;
+  }
+
+  private saveAlerts() {
+    return this.saveSetting(ALERTS_SETTING, JSON.stringify(this.alerts ?? []));
+  }
+
+  /**
+   * Compares what the agent reports with what this PC had before. Unplugged devices raise an alert at once
+   * (not while staff have it in maintenance); a hardware change raises one alert until staff accept it.
+   */
+  private async watchParts(key: string, dto: AgentPollDto, entry: { customer: { name: string } | null } | null, maintenance: boolean) {
+    const hardware = cleanHardware(dto.hardware);
+    const peripherals = cleanPeripherals(dto.peripherals);
+    if (!hardware && !peripherals) return;
+    const all = await this.loadParts();
+    const known = all[key] ?? {};
+    let changed = false;
+
+    if (hardware) {
+      if (!known.hardware) {
+        known.hardware = hardware;
+        changed = true;
+      } else {
+        const lines = hardwareChanges(known.hardware, hardware);
+        const alerts = await this.loadAlerts();
+        const open = alerts.find((a) => a.key === key && a.kind === 'hardware');
+        if (lines.length && open?.lines.join() !== lines.join()) {
+          await this.raise(key, dto, 'hardware', lines, entry, hardware);
+        } else if (!lines.length && open) {
+          // Put back as it was
+          this.alerts = alerts.filter((a) => a !== open);
+          await this.saveAlerts();
+        }
+      }
+    }
+
+    if (peripherals && JSON.stringify(peripherals) !== JSON.stringify(known.peripherals)) {
+      const lost = known.peripherals ? unplugged(known.peripherals, peripherals) : [];
+      if (lost.length && !maintenance) await this.raise(key, dto, 'peripheral', lost, entry);
+      known.peripherals = peripherals;
+      changed = true;
+    }
+
+    if (changed) {
+      all[key] = known;
+      await this.saveSetting(PARTS_SETTING, JSON.stringify(all));
+    }
+  }
+
+  private async raise(key: string, unit: AgentUnitDto, kind: PcAlert['kind'], lines: string[], entry: { customer: { name: string } | null } | null, hardware?: Hardware) {
+    let context: string | null = null;
+    if (entry) context = `during ${entry.customer?.name ?? 'a customer'}'s session`;
+    else {
+      const last = await this.prisma.entry.findFirst({
+        where: { machineId: unit.machineId, pcNumber: unit.pcNumber, isDeleted: false, endTime: { gte: new Date(Date.now() - AFTER_SESSION_MS) } },
+        orderBy: { endTime: 'desc' },
+        select: { endTime: true, customer: { select: { name: true } } },
+      });
+      if (last?.endTime) context = `after ${last.customer?.name ?? 'a customer'}'s session (ended ${hhmm(last.endTime)})`;
+    }
+    const alerts = (await this.loadAlerts()).filter((a) => !(kind === 'hardware' && a.key === key && a.kind === 'hardware'));
+    alerts.push({ id: randomBytes(6).toString('hex'), key, kind, lines, context, at: new Date().toISOString(), hardware });
+    this.alerts = alerts.slice(-MAX_ALERTS);
+    await this.saveAlerts();
+  }
+
+  /** Open alerts, newest first, with the PC's category name */
+  async listAlerts() {
+    const [alerts, machines] = await Promise.all([this.loadAlerts(), this.pcMachines()]);
+    return alerts
+      .map(({ hardware: _hw, ...a }) => {
+        const cut = a.key.indexOf(':');
+        const machineId = a.key.slice(0, cut);
+        return { ...a, machineId, pcNumber: a.key.slice(cut + 1), machineName: machines.find((m) => m.id === machineId)?.name ?? null };
+      })
+      .reverse();
+  }
+
+  /** Dismissing a hardware alert accepts the PC's new parts as normal. */
+  async dismissAlert(dto: AlertIdDto) {
+    const alerts = await this.loadAlerts();
+    const alert = alerts.find((a) => a.id === dto.id);
+    if (!alert) return { ok: true };
+    if (alert.hardware) {
+      const all = await this.loadParts();
+      all[alert.key] = { ...all[alert.key], hardware: alert.hardware };
+      await this.saveSetting(PARTS_SETTING, JSON.stringify(all));
+    }
+    this.alerts = alerts.filter((a) => a !== alert);
+    await this.saveAlerts();
+    return { ok: true };
+  }
+
+  // ─── Snack orders from the PC ───────────────────────────────────────────
+
+  /** A waiting order, dropped once it expires or its session is over */
+  private openOrder(key: string, entryId: string | null, now = Date.now()) {
+    const o = this.orders.get(key);
+    if (o && (now - o.at > ORDER_TTL_MS || o.entryId !== entryId)) this.orders.delete(key);
+    return this.orders.get(key) ?? null;
+  }
+
+  async menu() {
+    const [{ pcControl }, options] = await Promise.all([this.settings.get(), this.options()]);
+    if (!pcControl || !options.snackOrders) return [];
+    return this.prisma.product.findMany({
+      where: { isActive: true },
+      select: { id: true, name: true, category: true, price: true, stock: true },
+      orderBy: [{ category: 'asc' }, { name: 'asc' }],
+    });
+  }
+
+  async placeOrder(dto: OrderDto) {
+    const [{ pcControl }, options] = await Promise.all([this.settings.get(), this.options()]);
+    if (!pcControl || !options.snackOrders) throw new ForbiddenException('Ordering from the PC is turned off. Ask at the counter.');
+    const entry = await this.runningOn(dto.machineId, dto.pcNumber);
+    if (!entry) throw new BadRequestException('Start a session first');
+    const key = unitKey(dto.machineId, dto.pcNumber);
+    if (this.openOrder(key, entry.id)) throw new BadRequestException('Your last order is still waiting. Cancel it to change it.');
+    const products = await this.prisma.product.findMany({ where: { id: { in: dto.items.map((i) => i.productId) }, isActive: true } });
+    const items = dto.items.map((i) => {
+      const p = products.find((x) => x.id === i.productId);
+      if (!p) throw new BadRequestException('An item is no longer on the menu. Open the menu again.');
+      return { productId: p.id, name: p.name, price: p.price, quantity: i.quantity };
+    });
+    this.orders.set(key, { entryId: entry.id, customerName: entry.customer?.name ?? null, items, at: Date.now() });
+    return { ok: true };
+  }
+
+  cancelOrder(dto: AgentUnitDto) {
+    this.orders.delete(unitKey(dto.machineId, dto.pcNumber));
+    return { ok: true };
+  }
+
+  /** Waiting orders, oldest first */
+  async pendingOrders() {
+    if (!this.orders.size) return [];
+    const machines = await this.pcMachines();
+    const running = await this.runningEntries(machines.map((m) => m.id));
+    const now = Date.now();
+    const list: { machineId: string; machineName: string; pcNumber: string; customerName: string | null; items: SnackOrder['items']; total: number; at: string }[] = [];
+    for (const key of [...this.orders.keys()]) {
+      const cut = key.indexOf(':');
+      const machineId = key.slice(0, cut);
+      const pcNumber = key.slice(cut + 1);
+      const entry = running.find((e) => e.machineId === machineId && (e.pcNumber ?? '').trim() === pcNumber);
+      const o = this.openOrder(key, entry?.id ?? null, now);
+      const machine = machines.find((m) => m.id === machineId);
+      if (!o || !machine) continue;
+      list.push({
+        machineId,
+        machineName: machine.name,
+        pcNumber,
+        customerName: o.customerName,
+        items: o.items,
+        total: o.items.reduce((n, i) => n + i.price * i.quantity, 0),
+        at: new Date(o.at).toISOString(),
+      });
+    }
+    return list.sort((a, b) => a.at.localeCompare(b.at));
+  }
+
+  /** Adds the order to the session's snacks (stock and bill follow, as when staff add items) */
+  async acceptOrder(dto: AgentUnitDto) {
+    const key = unitKey(dto.machineId, dto.pcNumber);
+    const entry = await this.runningOn(dto.machineId, dto.pcNumber);
+    const order = this.openOrder(key, entry?.id ?? null);
+    if (!order || !entry) throw new BadRequestException('That order is gone: the session ended or the customer cancelled it.');
+    const current = await this.prisma.entryItem.findMany({ where: { entryId: entry.id } });
+    const inputs = [
+      ...current.map((i) => (i.productId ? { productId: i.productId, quantity: i.quantity } : { name: i.name, unitPrice: i.unitPrice, quantity: i.quantity })),
+      ...order.items.map((i) => ({ productId: i.productId, quantity: i.quantity })),
+    ] as EntryItemInputDto[];
+    await this.entries.setItems(entry.id, inputs);
+    this.orders.delete(key);
+    const list = order.items.map((i) => `${i.quantity}× ${i.name}`).join(', ');
+    this.addChat(key, 'staff', `Your order is on its way: ${list}. Added to your bill.`);
+    return { ok: true };
+  }
+
+  declineOrder(dto: AgentUnitDto) {
+    const key = unitKey(dto.machineId, dto.pcNumber);
+    if (this.orders.delete(key)) this.addChat(key, 'staff', "Sorry, we can't bring that order right now. Please ask at the counter.");
     return { ok: true };
   }
 
@@ -951,17 +1402,36 @@ export class PcAgentsService {
     ]);
     if (!pcControl) return;
     const time = hhmm(now);
-    if (options.wakeAt === time)
+    const at = now.getTime();
+    if (options.wakeAt === time || options.updatesAt === time)
       await wake(Object.values(await this.loadMacs()));
-    if (options.shutdownAt === time) {
-      // Only PCs nobody is using: a running session or maintenance keeps its PC on
+    if (options.updatesAt === time) this.updateRun = { startedAt: at, sent: new Set() };
+
+    // Only PCs nobody is using: a running session or maintenance keeps its PC on
+    const free = async () => {
       const { machines } = await this.list();
-      for (const m of machines) {
-        for (const pc of m.pcs) {
-          if (pc.online && pc.state === 'locked')
-            this.enqueue(unitKey(m.machineId, pc.pcNumber), 'shutdown');
-        }
+      return machines.flatMap((m) => m.pcs.filter((pc) => pc.online && pc.state === 'locked').map((pc) => unitKey(m.machineId, pc.pcNumber)));
+    };
+    if (options.shutdownAt === time) for (const key of await free()) this.enqueue(key, 'shutdown');
+    if (options.restartAt === time) for (const key of await free()) this.enqueue(key, 'restart');
+
+    const run = this.updateRun;
+    if (run && at - run.startedAt < UPDATE_SEND_MS) {
+      for (const key of await free()) {
+        if (run.sent.has(key)) continue;
+        run.sent.add(key);
+        this.enqueue(key, 'updates');
       }
+    } else if (run && at - run.startedAt >= UPDATE_RUN_MS) {
+      const stillFree = new Set(await free());
+      for (const key of run.sent) if (stillFree.has(key)) this.enqueue(key, 'shutdown');
+      this.updateRun = null;
+    }
+
+    const online = (key: string) => at - (this.seen.get(key)?.at ?? 0) < ONLINE_MS;
+    for (const key of idleToShutDown(this.freeSince, online, at, options.idleShutdownMinutes)) {
+      this.freeSince.delete(key);
+      this.enqueue(key, 'shutdown');
     }
   }
 }
@@ -976,6 +1446,26 @@ export class AgentKeyGuard implements CanActivate {
     throw new UnauthorizedException(
       'Wrong agent key. Copy it from Settings → PC control in the CRM.',
     );
+  }
+}
+
+/** First contact from a newly installed agent: it has no key until staff give it a PC in the CRM. */
+@ApiTags('PC agents')
+@Public()
+@Controller('agent')
+export class AgentPairingController {
+  constructor(private readonly agents: PcAgentsService) {}
+
+  @Get('hello')
+  @ApiOperation({ summary: 'Lets agents find the CRM on the café network' })
+  hello() {
+    return { app: 'sgh-crm' };
+  }
+
+  @Post('register')
+  @ApiOperation({ summary: 'A new agent introduces itself; answers with its PC and key once staff assign one' })
+  register(@Body() dto: AgentRegisterDto, @Req() req: Request) {
+    return this.agents.register(dto, req.socket.remoteAddress ?? null);
   }
 }
 
@@ -1053,6 +1543,24 @@ export class AgentController {
     return this.agents.cancelRequest(dto);
   }
 
+  @Get('menu')
+  @ApiOperation({ summary: 'Snacks and drinks the customer can order from the PC' })
+  menu() {
+    return this.agents.menu();
+  }
+
+  @Post('order')
+  @ApiOperation({ summary: 'Customer orders snacks from the PC; staff accept it in the CRM' })
+  order(@Body() dto: OrderDto) {
+    return this.agents.placeOrder(dto);
+  }
+
+  @Post('order/cancel')
+  @ApiOperation({ summary: 'Customer cancels their waiting order' })
+  cancelOrder(@Body() dto: AgentUnitDto) {
+    return this.agents.cancelOrder(dto);
+  }
+
   @Post('staff-login')
   @ApiOperation({ summary: 'Staff unlock the PC for 30 minutes with their CRM login' })
   staffLogin(@Body() dto: StaffLoginDto) {
@@ -1095,6 +1603,30 @@ export class PcAgentsController {
     return this.agents.chatFromStaff(dto);
   }
 
+  @Get('devices')
+  @ApiOperation({ summary: 'Installed agents by PC name, with the PC each was given' })
+  devices() {
+    return this.agents.listDevices();
+  }
+
+  @Post('devices/assign')
+  @ApiOperation({ summary: 'Give an installed agent its category and PC number' })
+  assignDevice(@Body() dto: AssignDeviceDto) {
+    return this.agents.assignDevice(dto);
+  }
+
+  @Post('devices/forget')
+  @ApiOperation({ summary: 'Remove an agent from the list' })
+  forgetDevice(@Body() dto: DeviceDto) {
+    return this.agents.forgetDevice(dto);
+  }
+
+  @Post('downloads')
+  @ApiOperation({ summary: 'Allow or stop downloads on a PC for the current session' })
+  downloads(@Body() dto: DownloadsDto) {
+    return this.agents.setDownloads(dto);
+  }
+
   @Get('requests')
   @ApiOperation({ summary: 'Time requests waiting from PC lock screens' })
   requests() {
@@ -1105,6 +1637,36 @@ export class PcAgentsController {
   @ApiOperation({ summary: 'Turn down a time request; the PC is told' })
   declineRequest(@Body() dto: AgentUnitDto) {
     return this.agents.declineRequest(dto);
+  }
+
+  @Get('orders')
+  @ApiOperation({ summary: 'Snack orders waiting from PCs' })
+  orders() {
+    return this.agents.pendingOrders();
+  }
+
+  @Post('orders/accept')
+  @ApiOperation({ summary: 'Add a PC snack order to its session bill' })
+  acceptOrder(@Body() dto: AgentUnitDto) {
+    return this.agents.acceptOrder(dto);
+  }
+
+  @Post('orders/decline')
+  @ApiOperation({ summary: 'Turn down a PC snack order; the PC is told' })
+  declineOrder(@Body() dto: AgentUnitDto) {
+    return this.agents.declineOrder(dto);
+  }
+
+  @Get('alerts')
+  @ApiOperation({ summary: 'Unplugged devices and hardware changes on PCs' })
+  alerts() {
+    return this.agents.listAlerts();
+  }
+
+  @Post('alerts/dismiss')
+  @ApiOperation({ summary: 'Dismiss an alert; for a hardware change, accept the new parts as normal' })
+  dismissAlert(@Body() dto: AlertIdDto) {
+    return this.agents.dismissAlert(dto);
   }
 
   @Post('chat/read')
@@ -1178,7 +1740,7 @@ export class PcAgentsController {
 
 @Module({
   imports: [MachinesModule, SettingsModule, EntriesModule, WalletModule, MembershipsModule],
-  controllers: [AgentController, PcAgentsController],
+  controllers: [AgentPairingController, AgentController, PcAgentsController],
   providers: [PcAgentsService, AgentKeyGuard, PrismaService],
 })
 export class PcAgentsModule {}

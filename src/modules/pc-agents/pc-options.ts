@@ -1,5 +1,5 @@
 import { Type } from 'class-transformer';
-import { ArrayMaxSize, IsArray, IsBoolean, IsOptional, IsString, Matches, MaxLength, ValidateIf, ValidateNested } from 'class-validator';
+import { ArrayMaxSize, IsArray, IsBoolean, IsInt, IsOptional, IsString, Matches, Max, MaxLength, Min, ValidateIf, ValidateNested } from 'class-validator';
 
 /** How PCs behave, set by the owner in Settings → PC control. */
 export interface PcOptions {
@@ -16,6 +16,14 @@ export interface PcOptions {
   walletLogin: boolean;
   /** With login on: customers without membership hours or wallet money may play and pay at the counter after */
   payLater: boolean;
+  /** Customers can order snacks and drinks from the timer bar; staff accept in the CRM */
+  snackOrders: boolean;
+  /** Shut down a PC left free this many minutes after its last session (null: never) */
+  idleShutdownMinutes: number | null;
+  /** "HH:MM": restart free PCs every night */
+  restartAt: string | null;
+  /** "HH:MM": wake PCs and let Steam/Epic download game updates, then shut down free ones 2 hours later */
+  updatesAt: string | null;
 }
 
 export const DEFAULT_PC_OPTIONS: PcOptions = {
@@ -26,6 +34,10 @@ export const DEFAULT_PC_OPTIONS: PcOptions = {
   shutdownAt: null,
   walletLogin: false,
   payLater: true,
+  snackOrders: true,
+  idleShutdownMinutes: null,
+  restartAt: null,
+  updatesAt: null,
 };
 
 export function parsePcOptions(raw: string | undefined): PcOptions {
@@ -61,4 +73,8 @@ export class PcOptionsDto implements PcOptions {
   @IsOptional() @ValidateIf((o) => o.shutdownAt !== null) @Matches(HHMM, { message: 'Times must be HH:MM' }) shutdownAt: string | null;
   @IsBoolean() walletLogin: boolean;
   @IsBoolean() payLater: boolean;
+  @IsOptional() @IsBoolean() snackOrders: boolean;
+  @IsOptional() @ValidateIf((o) => o.idleShutdownMinutes !== null) @IsInt() @Min(5) @Max(600) idleShutdownMinutes: number | null;
+  @IsOptional() @ValidateIf((o) => o.restartAt !== null) @Matches(HHMM, { message: 'Times must be HH:MM' }) restartAt: string | null;
+  @IsOptional() @ValidateIf((o) => o.updatesAt !== null) @Matches(HHMM, { message: 'Times must be HH:MM' }) updatesAt: string | null;
 }

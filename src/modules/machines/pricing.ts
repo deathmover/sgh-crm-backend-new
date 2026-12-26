@@ -98,6 +98,8 @@ export interface HappyHour {
   from: string;
   to: string;
   percent: number;
+  /** Night package: play costs at most this (₹), however long; never more than the normal price */
+  maxPrice?: number | null;
 }
 
 const minutesOf = (hhmm: string) => {
@@ -105,10 +107,11 @@ const minutesOf = (hhmm: string) => {
   return h * 60 + (m || 0);
 };
 
-/** Best happy-hour percent for a session starting at `start` (0 when none applies). */
-export function happyHourPercent(rules: HappyHour[] | null | undefined, start: Date): number {
+/** Best happy-hour deal for a session starting at `start`: biggest % off and lowest price cap. */
+export function happyHour(rules: HappyHour[] | null | undefined, start: Date): { percent: number; cap: number | null } {
   const now = start.getHours() * 60 + start.getMinutes();
   let best = 0;
+  let cap: number | null = null;
   for (const r of rules ?? []) {
     const from = minutesOf(r.from);
     const to = minutesOf(r.to);
@@ -118,10 +121,16 @@ export function happyHourPercent(rules: HappyHour[] | null | undefined, start: D
     if (!inWindow) continue;
     const day = overnight && now < to ? (start.getDay() + 6) % 7 : start.getDay();
     if (r.days.length && !r.days.includes(day)) continue;
-    best = Math.max(best, r.percent);
+    best = Math.max(best, r.percent || 0);
+    if (r.maxPrice && r.maxPrice > 0) cap = cap === null ? r.maxPrice : Math.min(cap, r.maxPrice);
   }
-  return Math.min(100, Math.max(0, best));
+  return { percent: Math.min(100, Math.max(0, best)), cap };
 }
 
-export const withHappyHour = (cost: number, percent: number) =>
-  percent > 0 ? Math.round((cost * (100 - percent)) / 100) : cost;
+/** Best happy-hour percent for a session starting at `start` (0 when none applies). */
+export const happyHourPercent = (rules: HappyHour[] | null | undefined, start: Date): number => happyHour(rules, start).percent;
+
+export const withHappyHour = (cost: number, percent: number, cap: number | null = null) => {
+  const discounted = percent > 0 ? Math.round((cost * (100 - percent)) / 100) : cost;
+  return cap !== null && cap > 0 ? Math.min(discounted, cap) : discounted;
+};

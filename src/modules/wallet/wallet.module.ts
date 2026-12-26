@@ -141,8 +141,8 @@ export class WalletService {
   /** Play cost on a PC for `minutes`, with any happy hour at `start`. */
   async costFn(machineId: string, pcNumber: string, start: Date) {
     const machine = (await this.machines.findOne(machineId)) as unknown as PricedMachine;
-    const pct = await this.machines.happyHourAt(start);
-    return (minutes: number) => withHappyHour(sessionCost(machine, minutes, pcNumber), pct);
+    const deal = await this.machines.happyHourAt(start);
+    return (minutes: number) => withHappyHour(sessionCost(machine, minutes, pcNumber), deal.percent, deal.cap);
   }
 
   /** Money added during a PC-login session buys more time on that session. */

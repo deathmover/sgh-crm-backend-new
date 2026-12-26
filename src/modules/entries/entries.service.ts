@@ -380,10 +380,12 @@ export class EntriesService {
     const roundedDuration = predefinedDuration
       ? this.machinesService.roundDuration(predefinedDuration)
       : undefined;
+    const deal = await this.machinesService.happyHourAt(new Date(startTime));
     const playCost = roundedDuration
       ? withHappyHour(
           sessionCost(machine as unknown as PricedMachine, roundedDuration),
-          await this.machinesService.happyHourAt(new Date(startTime)),
+          deal.percent,
+          deal.cap,
         )
       : 0;
     const playAmount = amountEach !== undefined ? amountEach : playCost;

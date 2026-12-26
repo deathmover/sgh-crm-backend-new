@@ -40,7 +40,8 @@ export class HappyHourDto implements HappyHour {
   @IsArray() @ArrayMaxSize(7) @IsInt({ each: true }) @Min(0, { each: true }) @Max(6, { each: true }) days: number[];
   @Matches(HHMM, { message: 'Times must be HH:MM' }) from: string;
   @Matches(HHMM, { message: 'Times must be HH:MM' }) to: string;
-  @IsInt() @Min(1) @Max(100) percent: number;
+  @IsInt() @Min(0) @Max(100) percent: number;
+  @IsOptional() @IsInt() @Min(1) @Max(100000) maxPrice?: number | null;
 }
 
 const parseJson = <T>(value: string | undefined, fallback: T): T => {

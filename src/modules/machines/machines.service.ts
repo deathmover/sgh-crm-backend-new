@@ -1,5 +1,5 @@
 import { BadRequestException, Injectable, NotFoundException } from '@nestjs/common';
-import { costFromRates, happyHourPercent, sessionCost, withHappyHour, type ControllerRates, type PricedMachine } from './pricing';
+import { costFromRates, happyHour, sessionCost, withHappyHour, type ControllerRates, type PricedMachine } from './pricing';
 import { SettingsService } from '../settings/settings.module';
 import { Prisma } from '@prisma/client';
 import { formatPcNumbers, parsePcNumbers } from './pc-numbers';
@@ -188,11 +188,13 @@ export class MachinesService {
   async calculateSessionCost(machineId: string, roundedMinutes: number, pcNumber?: string | null, startTime?: Date | string): Promise<number> {
     const machine = await this.findOne(machineId);
     const cost = sessionCost(machine as unknown as PricedMachine, roundedMinutes, pcNumber);
-    return startTime ? withHappyHour(cost, await this.happyHourAt(new Date(startTime))) : cost;
+    if (!startTime) return cost;
+    const deal = await this.happyHourAt(new Date(startTime));
+    return withHappyHour(cost, deal.percent, deal.cap);
   }
 
-  async happyHourAt(start: Date): Promise<number> {
-    return happyHourPercent((await this.settings.get()).happyHours, start);
+  async happyHourAt(start: Date) {
+    return happyHour((await this.settings.get()).happyHours, start);
   }
 
   /**

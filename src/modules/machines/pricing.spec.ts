@@ -1,4 +1,4 @@
-import { happyHourPercent, withHappyHour } from './pricing';
+import { happyHour, happyHourPercent, withHappyHour } from './pricing';
 
 // 2026-12-21 is a Monday (day 1)
 const at = (hhmm: string, date = '2026-12-21') => new Date(`${date}T${hhmm}:00`);
@@ -31,5 +31,26 @@ describe('happyHourPercent', () => {
     expect(happyHourPercent([...rules, { days: [], from: '12:00', to: '13:00', percent: 25 }], at('12:30'))).toBe(25);
     expect(withHappyHour(70, 25)).toBe(53);
     expect(withHappyHour(70, 0)).toBe(70);
+  });
+});
+
+describe('night package cap', () => {
+  const rules = [
+    { days: [], from: '22:00', to: '08:00', percent: 0, maxPrice: 300 },
+    { days: [5, 6], from: '22:00', to: '08:00', percent: 10, maxPrice: 250 },
+  ];
+
+  it('caps play cost for sessions starting in the window, never raising it', () => {
+    const mon = happyHour(rules, at('23:00'));
+    expect(mon).toEqual({ percent: 0, cap: 300 });
+    expect(withHappyHour(800, mon.percent, mon.cap)).toBe(300);
+    expect(withHappyHour(120, mon.percent, mon.cap)).toBe(120);
+    expect(happyHour(rules, at('12:00'))).toEqual({ percent: 0, cap: null });
+  });
+
+  it('takes the best % and the lowest cap when rules overlap', () => {
+    const sat = happyHour(rules, at('23:00', '2026-12-26'));
+    expect(sat).toEqual({ percent: 10, cap: 250 });
+    expect(withHappyHour(200, sat.percent, sat.cap)).toBe(180);
   });
 });

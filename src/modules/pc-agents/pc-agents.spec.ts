@@ -1,3 +1,4 @@
+import { idleToShutDown } from './pc-watch';
 import { amountDue, inputEvents, pcStats } from './pc-agents.module';
 
 describe('pcStats', () => {
@@ -41,5 +42,18 @@ describe('amountDue', () => {
     expect(amountDue({ finalAmount: 95 })).toBe(95);
     expect(amountDue({ finalAmount: 95, cashAmount: 20, onlineAmount: null, walletAmount: 10, creditPaid: 5 })).toBe(60);
     expect(amountDue({ finalAmount: 50, cashAmount: 60 })).toBe(0);
+  });
+});
+
+describe('idleToShutDown', () => {
+  it('picks online PCs free for the set minutes since their last session', () => {
+    const now = 100 * 60_000;
+    const free = new Map([
+      ['m:1', now - 31 * 60_000],
+      ['m:2', now - 10 * 60_000],
+      ['m:3', now - 45 * 60_000],
+    ]);
+    expect(idleToShutDown(free, (k) => k !== 'm:3', now, 30)).toEqual(['m:1']);
+    expect(idleToShutDown(free, () => true, now, null)).toEqual([]);
   });
 });
